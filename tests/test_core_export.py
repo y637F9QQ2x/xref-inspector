@@ -41,7 +41,7 @@ RESULTS = (
 )
 TARGET = Target(0x404000, 0x404008, "data_404000")
 
-# A file written by Xref Inspector 1.0 (format version 1): the reader keeps accepting it.
+# An export format version 1 file: the reader keeps accepting it.
 GOLDEN_JSON = """{
   "format": "xref-inspector",
   "version": 1,

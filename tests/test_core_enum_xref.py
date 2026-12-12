@@ -593,6 +593,61 @@ def test_fuzz_scan_never_raises_and_is_consistent():
             assert is_clean_text(match.label) and len(match.label) <= MAX_NAME_TEXT
 
 
+def test_fuzz_scan_with_the_search_matcher_is_identical():
+    # The plugin passes the matcher of its search (its cache already filled) to the post-scan.
+    rng = random.Random(42)
+    kinds = list(DisplayKind)
+    for _ in range(2000):
+        members = {f"F{bit}": 1 << bit for bit in rng.sample(range(16), rng.randrange(1, 6))}
+        if rng.random() < 0.3:
+            members["ALL"] = 0xFFFF
+        value = rng.choice(list(members.values()) + [rng.getrandbits(16), None])
+        constants = []
+        overrides = {}
+        for _ in range(rng.randrange(0, 20)):
+            form = rng.choice(["", "", "clear", "bit"])
+            entry = (rng.randrange(0, 64), rng.choice([rng.getrandbits(16), -rng.getrandbits(15), value or 1, rng.getrandbits(70)]), form)
+            constants.append(entry if rng.random() < 0.9 else rng.choice(["junk", (1,), (True, 1), None]))
+            if rng.random() < 0.3 and isinstance(entry, tuple):
+                overrides[entry[:2]] = DisplayOverride(rng.choice(kinds), rng.choice(["", "E", "Other"]))
+        arguments = dict(
+            flags=rng.choice([None, True, False]),
+            width=2,
+            enum_name="E",
+            overrides=overrides,
+            preferred=rng.choice(["", "F1", "ALL"]),
+            composites=rng.choice([True, False]),
+        )
+        matcher = EnumMatcher(
+            value,
+            members,
+            flags=arguments["flags"],
+            width=2,
+            enum_name="E",
+            preferred=arguments["preferred"],
+            composites=arguments["composites"],
+        )
+        for entry in constants:  # warm the cache the way the search does
+            if isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[1], int) and not isinstance(entry[0], bool):
+                matcher.classify(entry[1], entry[2])
+        expected = scan_enum_constants(value, members, constants, **arguments)
+        assert scan_enum_constants(value, members, constants, matcher=matcher, **arguments) == expected
+        assert find_enum_member_uses(value, members, constants, matcher=matcher, **arguments) == find_enum_member_uses(
+            value, members, constants, **arguments
+        )
+
+
+def test_scan_rejects_a_matcher_of_another_type():
+    for bad in ("matcher", {"value": 1}, 1):
+        with pytest.raises(TypeError):
+            scan_enum_constants(1, PROT, [(0x10, 1)], matcher=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            find_enum_member_uses(1, PROT, [(0x10, 1)], matcher=bad)  # type: ignore[arg-type]
+    # the matcher's own arguments win over the ones passed beside it
+    matcher = EnumMatcher(2, PROT, width=4)
+    assert [m.value for m in scan_enum_constants(1, {}, [(0x10, 1), (0x20, 2)], matcher=matcher).matches] == [2]
+
+
 def test_fuzz_extract_constants_against_an_oracle():
     rng = random.Random(42)
     names = list(bn.InstructionTextTokenType.__members__)

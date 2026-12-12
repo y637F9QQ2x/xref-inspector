@@ -41,7 +41,7 @@ def test_access_kind_labels():
 
 
 def test_deref_is_an_alias_of_unknown():
-    # version 1.0 called the unclassified kind DEREF; old settings and callers keep working
+    # development builds called the unclassified kind DEREF (pre-release name); old settings and callers keep working
     assert AccessKind.DEREF is AccessKind.UNKNOWN
     assert len(ACCESS_KINDS) == 5 and AccessKind.UNKNOWN.name == "UNKNOWN"
 

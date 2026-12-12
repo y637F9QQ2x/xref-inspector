@@ -711,6 +711,99 @@ def test_save_ledger_without_remove_metadata(view, monkeypatch):
     adapter.save_ledger(view, HighlightLedger())
 
 
+def test_state_key_follows_the_package_name():
+    assert adapter.LEDGER_KEY == "xref_inspector.state"
+    assert adapter.LEGACY_LEDGER_KEY == "xref_inspector.highlights"  # the key of earlier versions
+
+
+def test_ledger_of_an_earlier_version_is_read_and_moved(view):
+    old = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED), HighlightEntry(0x401000, 0x401020, GREEN)])
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = old.to_json()
+    assert adapter.load_ledger(view) == (old, None)
+    assert adapter.LEGACY_LEDGER_KEY in view.metadata_store  # reading changes nothing
+    adapter.save_ledger(view, old)
+    assert view.metadata_store[adapter.LEDGER_KEY] == old.to_json()
+    assert adapter.LEGACY_LEDGER_KEY not in view.metadata_store
+    assert adapter.load_ledger(view) == (old, None)
+
+
+def test_both_records_are_merged_and_the_current_one_wins(view):
+    current = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, GREEN, "x86_64")])
+    legacy = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED), HighlightEntry(0x402000, 0x402010, RED)])
+    view.metadata_store[adapter.LEDGER_KEY] = current.to_json()
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = legacy.to_json()
+    ledger, warning = adapter.load_ledger(view)
+    assert warning is None
+    assert ledger.entries == (HighlightEntry(0x401000, 0x401010, GREEN, "x86_64"), HighlightEntry(0x402000, 0x402010, RED))
+
+
+def test_merge_beyond_the_record_limit_is_reported(view, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_LEDGER_ENTRIES", 2)
+    current = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, GREEN)])
+    legacy = HighlightLedger.of([HighlightEntry(0x402000, 0x402000 + index, RED) for index in range(3)])
+    view.metadata_store[adapter.LEDGER_KEY] = current.to_json()
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = legacy.to_json()
+    ledger, warning = adapter.load_ledger(view)
+    assert [entry.addr for entry in ledger.entries] == [0x401010, 0x402000]
+    assert "2 highlights of the record of an earlier version could not be carried over" in warning
+
+
+def test_damaged_record_of_an_earlier_version_is_reported(view):
+    ledger = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED)])
+    view.metadata_store[adapter.LEDGER_KEY] = ledger.to_json()
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = "{broken"
+    loaded, warning = adapter.load_ledger(view)
+    assert loaded == ledger and "earlier version" in warning and "damaged" in warning
+
+
+def test_newer_record_under_either_key_is_read_only(view):
+    newer = '{"format":"xref-inspector-highlights","version":3,"entries":[]}'
+    for key in (adapter.LEDGER_KEY, adapter.LEGACY_LEDGER_KEY):
+        view.metadata_store.clear()
+        view.metadata_store[key] = newer
+        with pytest.raises(adapter.LedgerReadOnly):
+            adapter.load_ledger(view)
+
+
+def test_earlier_record_is_kept_when_the_new_one_cannot_be_stored(view, monkeypatch):
+    legacy = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED)])
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = legacy.to_json()
+    monkeypatch.setattr(view, "store_metadata", lambda key, value: (_ for _ in ()).throw(RuntimeError("read-only")))
+    with pytest.raises(RuntimeError):
+        adapter.save_ledger(view, legacy)
+    assert view.metadata_store[adapter.LEGACY_LEDGER_KEY] == legacy.to_json()
+
+
+def test_earlier_record_that_cannot_be_removed_is_logged(view, monkeypatch):
+    legacy = HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED)])
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = legacy.to_json()
+    monkeypatch.setattr(view, "remove_metadata", lambda key: (_ for _ in ()).throw(RuntimeError("locked")))
+    adapter.save_ledger(view, legacy)
+    assert view.metadata_store[adapter.LEDGER_KEY] == legacy.to_json()
+    assert bn.find_logs("warn", "could not remove the highlight record of an earlier version")
+    view.metadata_store.pop(adapter.LEGACY_LEDGER_KEY)
+    calls = []
+    monkeypatch.setattr(view, "remove_metadata", calls.append)
+    adapter.save_ledger(view, legacy)
+    assert calls == []  # nothing to move: the earlier key is not touched
+
+
+def test_unreadable_earlier_record_is_still_removed_after_a_save(view, monkeypatch):
+    real_query = view.query_metadata
+    view.metadata_store[adapter.LEGACY_LEDGER_KEY] = "{}"
+
+    def query(key):
+        if key == adapter.LEGACY_LEDGER_KEY:
+            raise RuntimeError("unreadable")
+        return real_query(key)
+
+    monkeypatch.setattr(view, "query_metadata", query)
+    ledger, warning = adapter.load_ledger(view)
+    assert ledger == HighlightLedger() and "RuntimeError" in warning
+    adapter.save_ledger(view, HighlightLedger.of([HighlightEntry(0x401000, 0x401010, RED)]))
+    assert adapter.LEGACY_LEDGER_KEY not in view.metadata_store
+
+
 # ----------------------------------------------------------------------- enums
 
 

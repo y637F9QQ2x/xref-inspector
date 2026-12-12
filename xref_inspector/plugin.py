@@ -68,6 +68,10 @@ MIN_MAX_INSTRUCTIONS = 1_000
 MAX_MAX_INSTRUCTIONS = 50_000_000
 MAX_CHOICES = 1000
 FLAG_MODES = {"auto": None, "always": True, "never": False}
+NEWER_LEDGER_MESSAGE = (
+    "The highlight record was written by a newer version of Xref Inspector; "
+    "update Xref Inspector to add or clear highlights."
+)
 
 _UI_ONLY_SCOPES = ["SettingsProjectScope", "SettingsResourceScope"]
 
@@ -498,7 +502,11 @@ def _highlight(bv: Any, collection: adapter.Collection, options: Options, xfilte
         _message(" ".join(parts + notes))
         return
     with _LEDGER_LOCK:
-        ledger, warning = adapter.load_ledger(bv)
+        try:
+            ledger, warning = adapter.load_ledger(bv)
+        except adapter.LedgerReadOnly:
+            _message(NEWER_LEDGER_MESSAGE, error=True)
+            return
         if warning:
             adapter.log_warn(warning)
         outcome = adapter.apply_highlights(bv, results, ledger, collection.archs)
@@ -552,19 +560,51 @@ def _ask_export_path(target: Target, fmt: str) -> str | None:
     if path != typed and os.path.exists(path):
         if not _confirm(f"{path} already exists. Replace it?"):
             return None
+    # The save dialog asked about the CSV file only; its sidecar may exist on its own.
+    if (
+        fmt == "csv"
+        and os.path.exists(path + ".meta.json")
+        and not os.path.exists(path)
+        and not _confirm(f"{path}.meta.json already exists. Replace it?")
+    ):
+        return None
     return path
+
+
+_TEMP_PREFIX = ".xref_inspector_"
+_TEMP_SUFFIX = ".tmp"
+
+
+def _discard_own_temporary(temporary: str, directory: str) -> None:
+    """Delete the temporary file that :func:`_write_atomic` created a moment ago, and nothing else.
+
+    File-deletion allowlist: this is the only place where Xref Inspector deletes a
+    file (``tests/test_engineering_rules.py`` enforces that). It is called only by
+    ``_write_atomic``, after a failed write, with the path ``tempfile.mkstemp``
+    returned to that same call. As a safeguard it also refuses any path that is not
+    a ``.xref_inspector_*.tmp`` file directly inside ``directory``. Exported files
+    and every other file are never deleted.
+    """
+    name = os.path.basename(temporary)
+    inside = os.path.normcase(os.path.dirname(os.path.abspath(temporary))) == os.path.normcase(os.path.abspath(directory))
+    if not (inside and name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)):
+        return
+    try:
+        pathlib.Path(temporary).unlink(missing_ok=True)
+    except OSError as exc:
+        adapter.log_warn(f"could not remove the temporary file {temporary}: {exc}")
 
 
 def _write_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` through a temporary file in the same directory, so a failure leaves no partial file."""
     directory = os.path.dirname(os.path.abspath(path))
-    handle, temporary = tempfile.mkstemp(prefix=".xref_inspector_", suffix=".tmp", dir=directory)
+    handle, temporary = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
             stream.write(text)
         os.replace(temporary, path)
     except BaseException:
-        pathlib.Path(temporary).unlink(missing_ok=True)  # our own temporary file
+        _discard_own_temporary(temporary, directory)
         raise
 
 
@@ -958,31 +998,40 @@ def _function_list(bv: Any, raw: object) -> tuple[frozenset[int] | None, tuple[s
 
 
 def show_references_filtered(bv: Any, addr: int) -> None:
-    """Show References Here (Filter)...: choose access kinds, functions, offsets, text and the output first."""
+    """Show References Here (Filter)...: choose access kinds, functions, offsets, text and the output first.
+
+    The target is chosen here (the cursor token is read from the UI); the filter
+    dialog, whose function names may need a scan of every function, runs in a
+    background task.
+    """
     options = read_options()
     choice = _choose_target(bv, addr)
     if choice is None:
         return
-    form = _filter_form(bv)
-    if form is None:
-        return
-    xfilter, output, filter_notes = form
-    path = ""
-    if output in _FORMATS:
-        path = _ask_export_path(choice.target, output) or ""
-        if not path:
+
+    def work(task: _Task) -> None:
+        form = _filter_form(bv)
+        if form is None:
             return
-    _run(
-        bv,
-        choice.target,
-        options,
-        output,
-        xfilter=xfilter,
-        notes=choice.notes + filter_notes,
-        empty_hint=choice.empty_hint,
-        path=path,
-        field=choice.field,
-    )
+        xfilter, output, filter_notes = form
+        path = ""
+        if output in _FORMATS:
+            path = _ask_export_path(choice.target, output) or ""
+            if not path:
+                return
+        _run(
+            bv,
+            choice.target,
+            options,
+            output,
+            xfilter=xfilter,
+            notes=choice.notes + filter_notes,
+            empty_hint=choice.empty_hint,
+            path=path,
+            field=choice.field,
+        )
+
+    _Task(f"{TITLE}: filter for {choice.target.name}", work).start()
 
 
 def show_references_range(bv: Any, start: int, length: int) -> None:
@@ -1001,7 +1050,11 @@ def highlight_references(bv: Any, addr: int) -> None:
 
 def _clear(bv: Any, sites: set[tuple[int, int]] | None, target: Target | None) -> None:
     with _LEDGER_LOCK:
-        ledger, warning = adapter.load_ledger(bv)
+        try:
+            ledger, warning = adapter.load_ledger(bv)
+        except adapter.LedgerReadOnly:
+            _message(NEWER_LEDGER_MESSAGE, error=True)
+            return
         if warning:
             adapter.log_warn(warning)
         if len(ledger) == 0:
@@ -1106,37 +1159,48 @@ def _pick_by_name(prompt: str, names: list[str]) -> int | None:
     return None if index is None else partial[index]
 
 
+STRUCT_LISTING_TEXT = f"{TITLE}: listing structure types"
+
+
 def show_type_field_references(bv: Any) -> None:
-    """Show Type Field References...: classify the accesses to one member of a structure type, through any pointer."""
+    """Show Type Field References...: classify the accesses to one member of a structure type, through any pointer.
+
+    Listing the types of a large database takes a while, so the listing and the
+    questions run in a background task; the search then runs in a task of its own.
+    """
     options = read_options()
-    structs = adapter.list_structures(bv)
-    if not structs:
-        _message("This view defines no structure types.")
-        return
-    struct_index = _pick_by_name("Structure", [info.name for info in structs])
-    if struct_index is None:
-        return
-    info = structs[struct_index]
-    if not info.members:
-        _message(f"{info.name} has no members.")
-        return
-    labels = [f"{name} (+{format_address(offset)}, {_size_text(width)})" for name, offset, width in info.members]
-    member_index = _pick_by_name("Member", labels)
-    if member_index is None:
-        return
-    member, offset, width = info.members[member_index]
-    index = _ask_choice("Output", [label for _, label in _FIELD_OUTPUTS])
-    if index is None:
-        return
-    output = _FIELD_OUTPUTS[index][0]
-    type_field = adapter.TypeField(info.name, member, offset, width, info.qualified)
-    target = type_field.target
-    path = ""
-    if output in _FORMATS:
-        path = _ask_export_path(target, output) or ""
-        if not path:
+
+    def work(task: _Task) -> None:
+        structs = adapter.list_structures(bv)
+        if not structs:
+            _message("This view defines no structure types.")
             return
-    _run(bv, target, options, output, path=path, empty_hint=_type_field_hint(target.name), field=type_field)
+        struct_index = _pick_by_name("Structure", [info.name for info in structs])
+        if struct_index is None:
+            return
+        info = structs[struct_index]
+        if not info.members:
+            _message(f"{info.name} has no members.")
+            return
+        labels = [f"{name} (+{format_address(offset)}, {_size_text(width)})" for name, offset, width in info.members]
+        member_index = _pick_by_name("Member", labels)
+        if member_index is None:
+            return
+        member, offset, width = info.members[member_index]
+        index = _ask_choice("Output", [label for _, label in _FIELD_OUTPUTS])
+        if index is None:
+            return
+        output = _FIELD_OUTPUTS[index][0]
+        type_field = adapter.TypeField(info.name, member, offset, width, info.qualified)
+        target = type_field.target
+        path = ""
+        if output in _FORMATS:
+            path = _ask_export_path(target, output) or ""
+            if not path:
+                return
+        _run(bv, target, options, output, path=path, empty_hint=_type_field_hint(target.name), field=type_field)
+
+    _Task(STRUCT_LISTING_TEXT, work).start()
 
 
 @dataclass(frozen=True)
@@ -1208,6 +1272,7 @@ def _enum_search(
         overrides=collection.overrides,
         preferred=choice.member,
         composites=options.enum_composites,
+        matcher=matcher,  # built with the same arguments; its cache already holds every constant
     )
     which = "chosen function" if functions is not None else "function"
     read = f"Scanned {plural(collection.instructions, 'instruction')} in {plural(collection.function_count, which)}"
@@ -1319,13 +1384,25 @@ def _enum_export(
     _message(" ".join(parts + list(extra) + notes))
 
 
+ENUM_LISTING_TEXT = f"{TITLE}: listing enumeration types"
+
+
 def find_enum_member_uses(bv: Any) -> None:
-    """Find Enum Member Uses...: list the constants that use one enumeration member (or all of them)."""
+    """Find Enum Member Uses...: list the constants that use one enumeration member (or all of them).
+
+    The enumerations are listed, the member chosen and the search run in one
+    background task.
+    """
     options = read_options()
-    choice = _choose_enum_member(bv)
-    if choice is None:
-        return
-    _Task(f"{TITLE}: uses of {_enum_subject(choice)}", lambda task: _enum_report(bv, task, choice, options, None, ())).start()
+
+    def work(task: _Task) -> None:
+        choice = _choose_enum_member(bv)
+        if choice is None:
+            return
+        task.report(f"{TITLE}: uses of {_enum_subject(choice)}")
+        _enum_report(bv, task, choice, options, None, ())
+
+    _Task(ENUM_LISTING_TEXT, work).start()
 
 
 _ENUM_OUTPUTS = (("report", "Show the report"), ("json", "Export to JSON..."), ("csv", "Export to CSV..."))
@@ -1354,41 +1431,46 @@ def _enum_filter_form(bv: Any) -> tuple[EnumFilter, str, tuple[str, ...]] | None
 def find_enum_member_uses_filtered(bv: Any) -> None:
     """Find Enum Member Uses (Filter)...: the enumeration search limited to some functions, forms, data or text."""
     options = read_options()
-    choice = _choose_enum_member(bv)
-    if choice is None:
-        return
-    form = _enum_filter_form(bv)
-    if form is None:
-        return
-    efilter, output, notes = form
-    subject = _enum_subject(choice)
-    if output == "report":
-        _Task(f"{TITLE}: uses of {subject}", lambda task: _enum_report(bv, task, choice, options, efilter, notes)).start()
-        return
-    path = _ask_enum_export_path(choice, output)
-    if path is not None:
-        _Task(
-            f"{TITLE}: exporting uses of {subject}",
-            lambda task: _enum_export(bv, task, choice, options, output, path, efilter, notes),
-        ).start()
+
+    def work(task: _Task) -> None:
+        choice = _choose_enum_member(bv)
+        if choice is None:
+            return
+        form = _enum_filter_form(bv)
+        if form is None:
+            return
+        efilter, output, notes = form
+        subject = _enum_subject(choice)
+        if output == "report":
+            task.report(f"{TITLE}: uses of {subject}")
+            _enum_report(bv, task, choice, options, efilter, notes)
+            return
+        path = _ask_enum_export_path(choice, output)
+        if path is not None:
+            task.report(f"{TITLE}: exporting uses of {subject}")
+            _enum_export(bv, task, choice, options, output, path, efilter, notes)
+
+    _Task(ENUM_LISTING_TEXT, work).start()
 
 
 def export_enum_member_uses(bv: Any) -> None:
     """Export Enum Member Uses...: write the constants that use one enumeration member to a JSON or CSV file."""
     options = read_options()
-    choice = _choose_enum_member(bv)
-    if choice is None:
-        return
-    fmt = _ask_format()
-    if fmt is None:
-        return
-    path = _ask_enum_export_path(choice, fmt)
-    if path is None:
-        return
-    _Task(
-        f"{TITLE}: exporting uses of {_enum_subject(choice)}",
-        lambda task: _enum_export(bv, task, choice, options, fmt, path, None, ()),
-    ).start()
+
+    def work(task: _Task) -> None:
+        choice = _choose_enum_member(bv)
+        if choice is None:
+            return
+        fmt = _ask_format()
+        if fmt is None:
+            return
+        path = _ask_enum_export_path(choice, fmt)
+        if path is None:
+            return
+        task.report(f"{TITLE}: exporting uses of {_enum_subject(choice)}")
+        _enum_export(bv, task, choice, options, fmt, path, None, ())
+
+    _Task(ENUM_LISTING_TEXT, work).start()
 
 
 # --------------------------------------------------------------- registration

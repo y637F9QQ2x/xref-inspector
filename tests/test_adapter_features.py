@@ -386,6 +386,27 @@ def test_file_hash_limits(tmp_path, monkeypatch):
     assert adapter._file_sha256(str(tmp_path)) == ""  # a directory
 
 
+def test_network_and_device_paths_are_never_opened(view, monkeypatch):
+    # A database names its file; a UNC name must not make an export connect to that host (SMB/NTLM).
+    def refuse(*args, **kwargs):
+        raise AssertionError("the path was touched")
+
+    monkeypatch.setattr(adapter.os.path, "isfile", refuse)
+    monkeypatch.setattr(adapter.os.path, "getsize", refuse)
+    for path in (r"\\host\share\x.exe", "//host/share/x.exe", r"\\?\C:\x.exe", r"\\.\PhysicalDrive0", "\\/host/x.exe"):
+        assert adapter._file_sha256(path) == "", path
+    view.file.original_filename = r"\\host\share\x.exe"
+    info = adapter.binary_info(view)
+    assert info.sha256 == "" and info.file == "x.exe"
+
+
+@pytest.mark.parametrize("path", ["D:\\cases\\x\\a.exe", "/srv/cases/x/a.exe", "rel\\dir/a.exe", "dir/sub\\a.exe", "a.exe"])
+def test_binary_info_file_name_is_split_on_every_os(view, path):
+    # On Linux and macOS os.path.basename keeps a Windows path whole (folder names included).
+    view.file.original_filename = path
+    assert adapter.binary_info(view, hash_file=False).file == "a.exe"
+
+
 # ------------------------------------------------------------------ enum IL scan
 
 FLAGS = {"FLAG_A": 1, "FLAG_B": 2, "FLAG_C": 4}
@@ -479,6 +500,74 @@ def test_enum_scan_reads_enum_typed_data(view):
     view._data[0x5100:0x5104] = (1).to_bytes(4, "big")
     big = adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="Flags")
     assert (0x405100, 1, "") in big.constants
+
+
+def test_enum_scan_skips_scalar_arrays(view, monkeypatch):
+    view.define_enum("Flags", [(name, value) for name, value in FLAGS.items()], width=4)
+    view.define_data_var(0x405000, 0x1000, "text", type=bn.FakeArrayType(bn.int_type(1), 0x1000))  # a char[0x1000] string
+    view._data[0x5000:0x5004] = (1).to_bytes(4, "little")
+    calls = []
+    original = adapter._type_enum_name
+
+    def counting(bv, typ):
+        calls.append(typ)
+        return original(bv, typ)
+
+    monkeypatch.setattr(adapter, "_type_enum_name", counting)
+    matcher = EnumMatcher(1, FLAGS, width=4, enum_name="Flags")
+    collection = adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="Flags")
+    assert collection.constants == [] and collection.data_variables == 1 and not collection.errors
+    assert len(calls) < 16  # the array and its element type, not each of the 4096 bytes
+    # an array of the enumeration itself is still read element by element
+    flags = bn.FakeNamedTypeReference("Flags", 4)
+    view.define_data_var(0x404100, 12, "modes", type=bn.FakeArrayType(flags, 3))
+    for index, value in enumerate((1, 2, 5)):
+        view._data[0x4100 + 4 * index : 0x4104 + 4 * index] = value.to_bytes(4, "little")
+    collection = adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="Flags")
+    assert sorted(collection.constants) == [(0x404100, 1, ""), (0x404108, 5, "")]
+
+
+def test_enum_data_scan_polls_cancel_per_variable(view):
+    view.define_enum("Flags", [(name, value) for name, value in FLAGS.items()], width=4)
+    flags = bn.FakeNamedTypeReference("Flags", 4)
+    view.define_data_var(0x405000, 4, "first", type=flags)
+    view.define_data_var(0x405100, 4, "second", type=flags)
+    view._data[0x5000:0x5004] = (1).to_bytes(4, "little")
+    view._data[0x5100:0x5104] = (1).to_bytes(4, "little")
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) >= 2
+
+    matcher = EnumMatcher(1, FLAGS, width=4, enum_name="Flags")
+    collection = adapter.collect_enum_constants(
+        view, matcher, max_instructions=10, scan_data=True, enum_name="Flags", cancelled=cancel_on_second_poll
+    )
+    assert collection.cancelled and len(polls) == 2
+    assert collection.data_variables == 1 and collection.constants == [(0x405000, 1, "")]  # the second was not read
+    complete = adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="Flags", cancelled=lambda: False)
+    assert not complete.cancelled and complete.data_variables == 2
+
+
+def test_enum_slots_stop_when_cancelled(view):
+    view.define_enum("Flags", [(name, value) for name, value in FLAGS.items()], width=4)
+    big = bn.FakeArrayType(bn.FakeNamedTypeReference("Flags", 4), 2000)
+    assert len(adapter._enum_slots(view, big, "Flags", 0x404000, 65_536)) == 2000
+    stopped = adapter._enum_slots(view, big, "Flags", 0x404000, 65_536, lambda: True)
+    assert 0 < len(stopped) < 2000  # polled every 1024 steps
+    view.define_data_var(0x404000, 4 * 2000, "table", type=big)
+    polls = []
+
+    def cancel_inside_the_last_variable():
+        polls.append(1)
+        return len(polls) >= 2  # the first poll is before the variable; the second inside it
+
+    matcher = EnumMatcher(1, FLAGS, width=4, enum_name="Flags")
+    cut = adapter.collect_enum_constants(
+        view, matcher, max_instructions=10, scan_data=True, enum_name="Flags", cancelled=cancel_inside_the_last_variable
+    )
+    assert cut.cancelled  # a variable cut short is never reported as complete
 
 
 def test_enum_scan_of_data_survives_odd_types(view, monkeypatch):

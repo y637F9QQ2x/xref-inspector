@@ -96,6 +96,15 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     assert bn.PluginCommand.registered == []
 
 
+def test_other_import_errors_are_raised(package_name, monkeypatch):
+    # A broken module of the plugin itself must not leave an installed plugin without commands silently.
+    monkeypatch.setitem(sys.modules, f"{package_name}.xref_inspector.core.enum_export", None)
+    with pytest.raises(ImportError) as caught:
+        _load_root(package_name)
+    assert caught.value.name == f"{package_name}.xref_inspector.core.enum_export"
+    assert bn.PluginCommand.registered == []
+
+
 def test_registration_errors_are_logged_not_raised(package_name, monkeypatch):
     def refuse(*args):
         raise RuntimeError("registration refused")

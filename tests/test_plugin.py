@@ -11,7 +11,7 @@ import binaryninja as bn
 import pytest
 
 from xref_inspector import plugin
-from xref_inspector.bn_adapter import LEDGER_KEY
+from xref_inspector.bn_adapter import LEDGER_KEY, LEGACY_LEDGER_KEY
 from xref_inspector.core.enum_export import loads_enum_csv, loads_enum_json
 from xref_inspector.core.export import loads_csv, loads_csv_metadata, loads_json
 from xref_inspector.core.ledger import HighlightEntry, HighlightLedger
@@ -79,6 +79,16 @@ def _ref(key):
     return plugin._setting_ref(key).replace("_", "\\_").replace(">", "\\>")
 
 
+def _started_texts():
+    """The initial text of every background task started so far."""
+    return [task.progress_history[0] for task in bn.BackgroundTaskThread.started]
+
+
+def _running_texts():
+    """The initial text of every background task that is running right now."""
+    return [task.progress_history[0] for task in bn.BackgroundTaskThread.started if not task.finished]
+
+
 # --------------------------------------------------------------------- options
 
 
@@ -115,7 +125,7 @@ def test_user_settings_are_read():
 
 def test_old_deref_setting_values_are_still_understood():
     _register_settings()
-    bn.Settings.values[plugin.KEY_KINDS] = ["READ", "DEREF"]  # stored by version 1.0
+    bn.Settings.values[plugin.KEY_KINDS] = ["READ", "DEREF"]  # the pre-release name of UNKNOWN
     assert plugin.read_options().kinds == frozenset({AccessKind.READ, AccessKind.UNKNOWN})
     assert not bn.find_logs("warn")
 
@@ -506,10 +516,28 @@ def test_filtered_export_writes_only_the_matching_rows(program, tmp_path):
     assert document.search.filter == ("Access kinds shown: READ",)
     assert document.search.count_map[AccessKind.WRITE] == 1  # found counts are all rows
     assert "Only the rows matching the filter were written (5 rows found)." in bn.message_boxes[-1]["text"]
+    started, messages = len(bn.BackgroundTaskThread.started), len(bn.message_boxes)
     bn.queue_answers("get_form_input", _form(output=2))
     bn.queue_answers("get_save_filename_input", None)
-    plugin.show_references_filtered(program, T)  # no file chosen: nothing runs
-    assert len(bn.BackgroundTaskThread.started) == 1
+    plugin.show_references_filtered(program, T)  # no file chosen: nothing is searched or written
+    assert _started_texts()[started:] == ["Xref Inspector: filter for data_404000"]  # only the dialog task
+    assert len(bn.message_boxes) == messages and os.listdir(tmp_path) == ["filtered.json"]
+
+
+def test_function_list_of_the_filter_is_resolved_in_a_background_task(program, monkeypatch):
+    calls = []
+    original = plugin.adapter.resolve_function_filter
+
+    def recording(bv, spec):
+        calls.append(_running_texts())
+        return original(bv, spec)
+
+    monkeypatch.setattr(plugin.adapter, "resolve_function_filter", recording)
+    bn.queue_answers("get_form_input", _form(functions="helper"))
+    plugin.show_references_filtered(program, T)
+    assert calls == [["Xref Inspector: filter for data_404000"]]  # off the UI thread, before the search
+    assert _rows(_last_report()["contents"]) == [ROWS["taken"]]
+    assert _started_texts() == ["Xref Inspector: filter for data_404000", "Xref Inspector: references to data_404000"]
 
 
 def test_filtered_highlight(program):
@@ -618,6 +646,64 @@ def test_version_1_highlight_records_are_still_cleared(program):
     assert int(main.get_instr_highlight(0x401010).color) == 0
 
 
+def test_newer_highlight_record_is_left_unchanged(program):
+    record = '{"format":"xref-inspector-highlights","version":3,"entries":[["0x401000","0x401010","RedHighlightColor","x86_64","new"]]}'
+    program.metadata_store[LEDGER_KEY] = record
+    main = program.get_function_at(0x401000)
+    commands = (
+        lambda: plugin.highlight_references(program, T),
+        lambda: plugin.clear_all_highlights(program),
+        lambda: plugin.clear_highlights_here(program, T),
+    )
+    for command in commands:
+        bn.message_boxes.clear()
+        command()
+        assert program.metadata_store[LEDGER_KEY] == record  # neither replaced nor removed
+        assert bn.message_boxes[-1]["text"] == plugin.NEWER_LEDGER_MESSAGE
+        assert bn.message_boxes[-1]["icon"] == bn.MessageBoxIcon.ErrorIcon
+    assert not [change for change in program.file.changes if change[1].startswith("metadata")]
+    assert int(main.get_instr_highlight(0x401010).color) == 0  # nothing was highlighted
+    assert not bn.find_logs("warn", "damaged")
+
+
+def test_highlight_record_of_an_earlier_version_is_carried_over(program):
+    # Earlier versions stored the record under "xref_inspector.highlights"; it is read, merged and moved.
+    assert LEDGER_KEY == "xref_inspector.state" and LEGACY_LEDGER_KEY == "xref_inspector.highlights"
+    main = program.get_function_at(0x401000)
+    main.set_user_instr_highlight(0x401010, bn.HighlightStandardColor.RedHighlightColor)
+    program.metadata_store[LEGACY_LEDGER_KEY] = (
+        '{"format":"xref-inspector-highlights","version":2,"entries":[["0x401000","0x401010","RedHighlightColor","x86_64"]]}'
+    )
+    plugin.clear_all_highlights(program)
+    assert bn.message_boxes[-1]["text"] == "Cleared 1 highlight."
+    assert int(main.get_instr_highlight(0x401010).color) == 0
+    assert LEGACY_LEDGER_KEY not in program.metadata_store and LEDGER_KEY not in program.metadata_store
+
+
+def test_highlights_recorded_before_an_upgrade_stay_clearable(program):
+    main = program.get_function_at(0x401000)
+    main.set_user_instr_highlight(0x401070, bn.HighlightStandardColor.BlueHighlightColor)
+    program.metadata_store[LEGACY_LEDGER_KEY] = (
+        '{"format":"xref-inspector-highlights","version":1,"entries":[["0x401000","0x401070","BlueHighlightColor"]]}'
+    )
+    plugin.highlight_references(program, T)
+    assert LEGACY_LEDGER_KEY not in program.metadata_store  # moved to the new key after the new record was stored
+    ledger = HighlightLedger.from_json(program.metadata_store[LEDGER_KEY])
+    assert [entry.addr for entry in ledger.entries] == [0x401010, 0x401020, 0x401030, 0x401070, 0x402010]
+    plugin.clear_all_highlights(program)
+    assert bn.message_boxes[-1]["text"] == "Cleared 5 highlights."
+    assert int(main.get_instr_highlight(0x401070).color) == 0
+    assert LEDGER_KEY not in program.metadata_store
+
+
+def test_newer_record_under_the_earlier_key_is_left_unchanged(program):
+    record = '{"format":"xref-inspector-highlights","version":3,"entries":[]}'
+    program.metadata_store[LEGACY_LEDGER_KEY] = record
+    plugin.highlight_references(program, T)
+    assert bn.message_boxes[-1]["text"] == plugin.NEWER_LEDGER_MESSAGE
+    assert program.metadata_store[LEGACY_LEDGER_KEY] == record and LEDGER_KEY not in program.metadata_store
+
+
 # ----------------------------------------------------------------------- export
 
 
@@ -686,6 +772,31 @@ def test_export_fixes_a_mismatched_extension(program, tmp_path):
     plugin.export_references(program, T)
     assert loads_csv((tmp_path / "taken.json.csv").read_bytes()).results
     assert plugin._with_extension("notes.txt", ".csv") == "notes.txt"
+
+
+def test_csv_export_asks_before_replacing_a_lone_sidecar(program, tmp_path):
+    path = tmp_path / "x.csv"
+    sidecar = tmp_path / "x.csv.meta.json"
+    sidecar.write_text("sentinel")
+    bn.queue_answers("get_choice_input", 1)  # CSV
+    bn.queue_answers("get_save_filename_input", str(path))
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    plugin.export_references(program, T)
+    assert bn.message_boxes[-1]["text"] == f"{path}.meta.json already exists. Replace it?"
+    assert sidecar.read_text() == "sentinel" and not path.exists()
+    assert not bn.BackgroundTaskThread.started
+    bn.queue_answers("get_choice_input", 1)
+    bn.queue_answers("get_save_filename_input", str(path))
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin.export_references(program, T)
+    assert len(loads_csv(path.read_bytes()).results) == 5
+    assert loads_csv_metadata(sidecar.read_bytes()).rows == 5
+    # a CSV the save dialog already asked about: its sidecar is replaced with it, without a second question
+    questions = len(bn.message_boxes)
+    bn.queue_answers("get_choice_input", 1)
+    bn.queue_answers("get_save_filename_input", str(path))
+    plugin.export_references(program, T)
+    assert len(bn.message_boxes) == questions + 1 and bn.message_boxes[-1]["text"].startswith("Exported 5 references")
 
 
 def test_cancelled_export_asks_before_writing(program, tmp_path):
@@ -761,6 +872,35 @@ def test_atomic_write_leaves_nothing_behind_on_failure(tmp_path, monkeypatch):
         plugin._write_atomic(str(target), "new")
     assert target.read_text() == "old"
     assert os.listdir(tmp_path) == ["out.json"]
+
+
+def test_only_our_own_temporary_file_is_ever_deleted(tmp_path):
+    # The deletion allowlist refuses every path that is not a temporary file of _write_atomic in that directory.
+    (tmp_path / "sub").mkdir()
+    kept = [
+        tmp_path / "out.json",
+        tmp_path / "out.tmp",
+        tmp_path / ".xref_inspector_out.json",
+        tmp_path / "sub" / ".xref_inspector_abc.tmp",
+    ]
+    for path in kept:
+        path.write_text("user data")
+    for path in kept:
+        plugin._discard_own_temporary(str(path), str(tmp_path))
+    assert [path.read_text() for path in kept] == ["user data"] * len(kept)
+    own = tmp_path / ".xref_inspector_abc.tmp"
+    own.write_text("partial")
+    plugin._discard_own_temporary(str(own), str(tmp_path))
+    assert not own.exists()
+    plugin._discard_own_temporary(str(own), str(tmp_path))  # already gone: nothing happens
+
+
+def test_a_temporary_file_that_cannot_be_removed_is_logged(tmp_path, monkeypatch):
+    own = tmp_path / ".xref_inspector_abc.tmp"
+    own.write_text("partial")
+    monkeypatch.setattr(plugin.pathlib.Path, "unlink", lambda self, missing_ok=False: (_ for _ in ()).throw(PermissionError("locked")))
+    plugin._discard_own_temporary(str(own), str(tmp_path))
+    assert own.exists() and bn.find_logs("warn", "could not remove the temporary file")
 
 
 def test_export_file_names_are_safe():
@@ -847,7 +987,46 @@ def test_type_field_messages_and_cancellation(view, typed_program):
     for answers in ((None,), (0, None), (0, 0, None)):
         bn.queue_answers("get_choice_input", *answers)
         plugin.show_type_field_references(typed_program)
-    assert not bn.reports and not bn.BackgroundTaskThread.started
+    assert not bn.reports
+    # only the listing tasks that asked the questions ran: nothing was searched
+    assert _started_texts() == [plugin.STRUCT_LISTING_TEXT] * 5
+    assert all(task.progress_history == [plugin.STRUCT_LISTING_TEXT] for task in bn.BackgroundTaskThread.started)
+
+
+def test_structure_types_are_listed_in_a_background_task(typed_program, monkeypatch):
+    calls = []
+    original = plugin.adapter.list_structures
+
+    def recording(bv, *args, **kwargs):
+        calls.append(_running_texts())
+        return original(bv, *args, **kwargs)
+
+    monkeypatch.setattr(plugin.adapter, "list_structures", recording)
+    bn.queue_answers("get_choice_input", 0, 1, 0)  # Config, timeout, report
+    plugin.show_type_field_references(typed_program)
+    assert calls == [[plugin.STRUCT_LISTING_TEXT]]  # off the UI thread
+    assert _last_report()["title"] == "Xref Inspector: Config.timeout"
+    assert _started_texts() == [plugin.STRUCT_LISTING_TEXT, "Xref Inspector: references to Config.timeout"]
+
+
+def test_type_and_enum_pickers_find_names_beyond_10000(view):
+    for index in range(10_001):
+        view.define_type(f"s{index:05d}", bn.FakeStructureType([(f"m{index}", 0, bn.int_type(4))]))
+    bn.queue_answers("get_text_line_input", "s10000")  # more than MAX_CHOICES names: typed
+    bn.queue_answers("get_choice_input", None)  # the member question is the last one
+    plugin.show_type_field_references(view)
+    prompt, _, labels = [call for call in bn.interaction_calls if call[0] == "get_choice_input"][-1][1]
+    assert (prompt, labels) == ("Member", ["m10000 (+0x0, 4 bytes)"])
+    enums = bn.FakeBinaryView(bytes(16))
+    for index in range(10_001):
+        enums.define_enum(f"e{index:05d}", [(f"V{index}", 1)], width=4)
+    bn.queue_answers("get_text_line_input", "e10000")
+    bn.queue_answers("get_choice_input", None)
+    plugin.find_enum_member_uses(enums)
+    prompt, _, labels = [call for call in bn.interaction_calls if call[0] == "get_choice_input"][-1][1]
+    assert (prompt, labels) == ("Member", ["All members", "V10000 = 0x1"])
+    assert not [box for box in bn.message_boxes if box["text"].startswith("Nothing is called")]
+    assert not bn.reports
 
 
 # ------------------------------------------------------------------------ enums
@@ -930,6 +1109,23 @@ def test_composite_members_follow_the_setting(view):
     assert "No uses found." in _last_report()["contents"]
 
 
+def test_enum_post_scan_reuses_the_search_matcher(enum_program, monkeypatch):
+    from xref_inspector.core.enum_xref import EnumMatcher
+
+    covered = []
+    original = EnumMatcher._cover
+
+    def counting(self, constant, start, exclude=None):
+        covered.append(constant)
+        return original(self, constant, start, exclude)
+
+    monkeypatch.setattr(EnumMatcher, "_cover", counting)
+    bn.queue_answers("get_choice_input", 2, 1)  # Flags, FLAG_A
+    plugin.find_enum_member_uses(enum_program)
+    assert "3 uses." in _last_report()["contents"]
+    assert sorted(covered) == [3, 7]  # one decomposition per distinct constant, not one per phase
+
+
 def test_find_enum_member_uses_without_flag_decomposition(enum_program):
     _register_settings()
     bn.Settings().set_string(plugin.KEY_FLAGS, "never")
@@ -999,7 +1195,9 @@ def test_find_enum_member_uses_messages_and_cancellation(view, enum_program):
     plugin.find_enum_member_uses(enum_program)
     bn.queue_answers("get_choice_input", 2, None)
     plugin.find_enum_member_uses(enum_program)
-    assert not bn.reports and not bn.BackgroundTaskThread.started
+    assert not bn.reports
+    # only the listing tasks that asked the questions ran: no search started
+    assert [task.progress_history for task in bn.BackgroundTaskThread.started] == [[plugin.ENUM_LISTING_TEXT]] * 4
 
 
 def test_find_enum_member_uses_with_typed_names(enum_program, monkeypatch):
@@ -1069,7 +1267,9 @@ def test_export_enum_member_uses_cancellation(enum_program, tmp_path):
     bn.queue_answers("get_choice_input", 2, 1, 0)
     bn.queue_answers("get_save_filename_input", None)
     plugin.export_enum_member_uses(enum_program)
-    assert not bn.BackgroundTaskThread.started
+    # only the listing tasks that asked the questions ran: nothing was searched or written
+    assert [task.progress_history for task in bn.BackgroundTaskThread.started] == [[plugin.ENUM_LISTING_TEXT]] * 4
+    assert not bn.message_boxes and not bn.reports and not list(tmp_path.iterdir())
     path = tmp_path / "partial.json"
     bn.BackgroundTaskThread.cancel_immediately = True
     bn.queue_answers("get_choice_input", 2, 1, 0)
@@ -1443,5 +1643,26 @@ def test_enum_filter_cancellation_and_errors(enum_functions):
     bn.queue_answers("get_form_input", _enum_form(output=1))
     bn.queue_answers("get_save_filename_input", None)
     plugin.find_enum_member_uses_filtered(enum_functions)
-    assert not bn.BackgroundTaskThread.started and not bn.reports
+    assert not bn.reports
+    # only the listing tasks that asked the questions ran: no search started
+    assert [task.progress_history for task in bn.BackgroundTaskThread.started] == [[plugin.ENUM_LISTING_TEXT]] * 5
     assert plugin._choice_index(True, 3) == 0 and plugin._choice_index(5, 3) == 0 and plugin._choice_index(2, 3) == 2
+
+
+def test_enum_lookups_run_in_a_background_task(enum_functions, monkeypatch):
+    calls = []
+    for name in ("list_enums", "resolve_function_filter"):
+
+        def recording(*args, _name=name, _original=getattr(plugin.adapter, name), **kwargs):
+            calls.append((_name, _running_texts()))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(plugin.adapter, name, recording)
+    bn.queue_answers("get_choice_input", 2, 1)  # Flags, FLAG_A
+    bn.queue_answers("get_form_input", _enum_form(functions="helper"))
+    plugin.find_enum_member_uses_filtered(enum_functions)
+    # the listing and the function-name lookup ran off the UI thread, in the one task that also searched
+    assert calls == [("list_enums", [plugin.ENUM_LISTING_TEXT]), ("resolve_function_filter", [plugin.ENUM_LISTING_TEXT])]
+    assert _started_texts() == [plugin.ENUM_LISTING_TEXT]
+    assert bn.BackgroundTaskThread.started[0].progress_history[1] == "Xref Inspector: uses of FLAG_A"
+    assert "Functions: helper" in _last_report()["contents"]

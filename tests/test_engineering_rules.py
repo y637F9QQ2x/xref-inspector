@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 
 import pytest
@@ -104,7 +105,17 @@ def test_entry_point_matches_the_required_shape():
     assert [(alias.name, alias.asname) for alias in first.names] == [("register", "_r")]
     call = handler.body[1]
     assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call) and call.value.func.id == "_r"
-    assert [type(handler.handlers[0].type).__name__, handler.handlers[0].type.id] == ["Name", "ImportError"]
+    (except_clause,) = handler.handlers
+    assert [type(except_clause.type).__name__, except_clause.type.id] == ["Name", "ImportError"]
+    assert except_clause.name == "_exc"
+    # Only a missing Binary Ninja API is tolerated; any other ImportError is raised again.
+    (guard,) = except_clause.body
+    assert isinstance(guard, ast.If) and not guard.orelse
+    names = {node.id for node in ast.walk(guard.test) if isinstance(node, ast.Name)}
+    constants = {node.value for node in ast.walk(guard.test) if isinstance(node, ast.Constant)}
+    assert "__package__" in names and "_exc" in names and "binaryninja" in constants
+    assert len(guard.body) == 1 and isinstance(guard.body[0], ast.Raise) and guard.body[0].exc is None
+    assert not handler.orelse and not handler.finalbody
 
 
 def test_plugin_package_init_does_not_import_binaryninja():
@@ -130,22 +141,38 @@ DANGEROUS_MODULES = {
     "multiprocessing",
     "webbrowser",
     "importlib",
+    "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "remove", "unlink", "rmdir"}
+DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "remove", "unlink", "rmdir", "removedirs"}
+
+
+def _dangerous_os_name(name: str) -> bool:
+    """``os.<name>`` runs a program, deletes a file or forks (every ``spawn*`` and ``exec*`` variant included)."""
+    return name in DANGEROUS_OS or name.startswith(("spawn", "exec"))
+
+
+def test_dangerous_os_names_cover_every_variant():
+    for name in ("spawnle", "spawnvpe", "spawnlp", "execve", "execlp", "execvpe", "system", "unlink"):
+        assert _dangerous_os_name(name), name
+    for name in ("replace", "fdopen", "path", "getpid", "makedirs"):
+        assert not _dangerous_os_name(name), name
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            dangerous = [name for name in names if _dangerous_os_name(name)]
+            assert not dangerous, f"{_rel(path)} imports os.{dangerous[0]}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os_name(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -153,6 +180,101 @@ def test_core_does_no_file_io(path):
     for node in ast.walk(_tree(path)):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             assert node.func.id != "open", f"{_rel(path)}:{node.lineno} opens a file"
+
+
+FILE_SYSTEM_MODULES = {"os", "pathlib", "shutil", "tempfile", "glob", "fileinput", "mmap", "zipfile", "tarfile", "gzip", "bz2", "lzma", "sqlite3", "dbm"}
+IN_MEMORY_IO = {"StringIO", "BytesIO"}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_not_reach_the_file_system(path):
+    # The core works on strings and bytes only; files are read and written by the adapter and plugin layers.
+    tree = _tree(path)
+    for level, module, names in _imports(tree):
+        if level:
+            continue
+        assert module.split(".")[0] not in FILE_SYSTEM_MODULES, f"{_rel(path)} imports {module}"
+        if module == "io":
+            assert set(names) <= IN_MEMORY_IO, f"{_rel(path)} imports {names} from io"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "io":
+            assert node.attr in IN_MEMORY_IO, f"{_rel(path)}:{node.lineno} uses io.{node.attr}"
+
+
+# File deletion: the plugin deletes exactly one kind of file, the temporary file its own
+# atomic write created, and only through this one allowlisted helper.
+DELETION_ALLOWLIST = {("xref_inspector/plugin.py", "_discard_own_temporary")}
+_DELETING_NAMES = {"unlink", "rmdir", "removedirs", "rmtree"}
+
+
+def _calls_by_function(tree: ast.AST) -> list[tuple[str, ast.Call]]:
+    """``(innermost enclosing function name, call)`` for every call (``""`` at module level)."""
+    found: list[tuple[str, ast.Call]] = []
+
+    def visit(node: ast.AST, owner: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            if isinstance(child, ast.Call):
+                found.append((owner, child))
+            visit(child, owner)
+
+    visit(tree, "")
+    return found
+
+
+def _deletes_a_file(call: ast.Call) -> bool:
+    """``x.unlink()``, ``x.rmdir()``, ``shutil.rmtree()``, ``os.remove()`` and friends (``list.remove`` is not one)."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if func.attr in _DELETING_NAMES:
+            return True
+        return func.attr == "remove" and isinstance(func.value, ast.Name) and func.value.id == "os"
+    return isinstance(func, ast.Name) and func.id in _DELETING_NAMES
+
+
+@pytest.mark.parametrize(
+    "code, deletes",
+    [
+        ("os.remove(a)", True),
+        ("pathlib.Path(a).unlink(missing_ok=True)", True),
+        ("shutil.rmtree(a)", True),
+        ("rmtree(a)", True),
+        ("p.rmdir()", True),
+        ("os.removedirs(a)", True),
+        ("items.remove(a)", False),
+        ("os.replace(a, b)", False),
+        ("def f():\n    def g():\n        p.unlink()\n", True),
+    ],
+)
+def test_deletion_detector(code, deletes):
+    calls = _calls_by_function(ast.parse(code))
+    assert any(_deletes_a_file(call) for _, call in calls) == deletes
+    if code.startswith("def f"):
+        assert [function for function, call in calls if _deletes_a_file(call)] == ["g"]  # the innermost function
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_files_are_deleted_only_by_the_allowlisted_helper(path):
+    for function, call in _calls_by_function(_tree(path)):
+        if _deletes_a_file(call):
+            assert (_rel(path), function) in DELETION_ALLOWLIST, f"{_rel(path)}:{call.lineno} deletes a file in {function or 'module code'}"
+
+
+def test_the_deletion_helper_is_used_only_by_the_atomic_write():
+    calls = _calls_by_function(_tree(os.path.join(PACKAGE, "plugin.py")))
+    assert [function for function, call in calls if _deletes_a_file(call)] == ["_discard_own_temporary"]
+    callers = [
+        function
+        for function, call in calls
+        if isinstance(call.func, ast.Name) and call.func.id == "_discard_own_temporary"
+    ]
+    assert callers == ["_write_atomic"]
+    for path in PACKAGE_FILES:
+        if _rel(path) != "xref_inspector/plugin.py":
+            with open(path, encoding="utf-8") as handle:
+                assert "_discard_own_temporary" not in handle.read(), _rel(path)
 
 
 _MUTABLE_CALLS = {"list", "dict", "set", "bytearray", "defaultdict", "OrderedDict", "Counter", "deque"}
@@ -260,6 +382,35 @@ def test_files_are_ascii_without_invisible_characters(path):
         data = handle.read()
     assert data.isascii(), f"{_rel(path)} contains non-ASCII bytes"
     assert b"\x00" not in data and b"\x1b" not in data, f"{_rel(path)} contains control characters"
+
+
+# A drive letter followed by a users or tools folder, or a POSIX home directory.
+_PERSONAL_PATH = re.compile(r"[A-Za-z]:[\\/]+(?:Users|Tools|Documents and Settings)[\\/]|/(?:home|Users)/[A-Za-z0-9_.-]+/", re.IGNORECASE)
+
+
+def test_personal_path_detector():
+    # The examples are assembled at run time so that this file does not contain them.
+    drive, slash, users = "C" + ":", "/", "Us" + "ers"
+    examples = (
+        drive + slash + users + "/me/x",
+        drive.lower() + "\\" + users.lower() + "\\me",
+        drive + "\\\\" + users + "\\\\me",
+        drive + slash + "Tools/x",
+        slash + "home" + "/me/x",
+        slash + users + "/me/x",
+    )
+    for text in examples:
+        assert _PERSONAL_PATH.search(text), text
+    for text in ("D:\\cases\\x\\a.exe", "/srv/cases/a.exe", "~/binaryninja/python", "Plugins > Manage Extensions"):
+        assert not _PERSONAL_PATH.search(text), text
+
+
+@pytest.mark.parametrize("path", _repository_files(), ids=_rel)
+def test_no_personal_or_machine_paths(path):
+    with open(path, "rb") as handle:
+        text = handle.read().decode("ascii", "replace")
+    match = _PERSONAL_PATH.search(text)
+    assert match is None, f"{_rel(path)} contains the path {match.group(0)!r}"
 
 
 def test_the_fake_api_is_the_one_under_test():

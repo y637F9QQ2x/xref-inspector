@@ -14,7 +14,11 @@ for _path in (REPO_ROOT, FAKE_DIR):
     while _path in sys.path:
         sys.path.remove(_path)
     sys.path.insert(0, _path)
-for _name in [name for name in sys.modules if name == "binaryninja" or name.startswith("binaryninja.")]:
+for _name in [
+    name
+    for name in sys.modules
+    if name in ("binaryninja", "binaryninjaui") or name.startswith(("binaryninja.", "binaryninjaui."))
+]:
     del sys.modules[_name]
 
 import binaryninja  # noqa: E402  (the fake, by construction)

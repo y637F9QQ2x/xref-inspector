@@ -5,7 +5,7 @@ JSON (``"format": "xref-inspector"``, ``"version": 2``)::
     {
       "format": "xref-inspector",
       "version": 2,
-      "generator": {"name": "Xref Inspector", "version": "1.1.0"},
+      "generator": {"name": "Xref Inspector", "version": "1.1.1"},
       "binary": {"file": "sample.exe", "sha256": "9f86...", "view_type": "PE",
                  "arch": "x86_64", "platform": "windows-x86_64"},
       "target": {"kind": "address", "start": "0x404000", "length": 8, "name": "data_404000"},
@@ -701,7 +701,7 @@ def _load_document(data: str | bytes, format_id: str) -> tuple[dict, int]:
 
 
 def loads_json(data: str | bytes) -> ExportDocument:
-    """Read a document written by :func:`dumps_json` (version 2) or by Xref Inspector 1.0 (version 1)."""
+    """Read a document written by :func:`dumps_json` (export format version 2) or an export format version 1 file."""
     document, version = _load_document(data, FORMAT_ID)
     _expect_keys(document, _DOCUMENT_KEYS_V1 if version == 1 else _DOCUMENT_KEYS, "document")
     target = _parse_target(document["target"], version)
@@ -785,7 +785,7 @@ def _csv_row(row: list[str], where: str, version: int, names: dict[int, str]) ->
 
 
 def loads_csv(data: str | bytes) -> ExportDocument:
-    """Read a file written by :func:`dumps_csv` (or by Xref Inspector 1.0)."""
+    """Read a file written by :func:`dumps_csv` (or an export format version 1 file)."""
     text = decode_text(data, MAX_INPUT_BYTES)
     if "\x00" in text:
         raise ParseError("the CSV text contains a NUL character")

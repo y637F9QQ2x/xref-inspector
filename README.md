@@ -10,26 +10,33 @@ each read and write, can color the referencing instructions by access kind, expo
 the list to JSON or CSV, and finds the uses of enumeration members, including
 constants that OR several flags together.
 
+## Installation
+
+Install Xref Inspector from the Extension Manager (**Plugins > Manage Extensions**), or
+clone this repository into the Binary Ninja user plugins folder (**Plugins > Open
+Plugin Folder...**) and restart Binary Ninja. It needs Binary Ninja 6.0 or later and
+no other Python packages.
+
 ## Commands
 
-All commands are in the `Xref Inspector` plugin menu. They are also in the command
+All commands are in the **Plugins > Xref Inspector** menu. They are also in the command
 palette (Ctrl+P, or Cmd+P on macOS), and you can bind keys to them in the
 Keybindings preferences; `Show References Here` is a good candidate.
 
 | Command | What it does |
 |---|---|
-| `Show References Here` | Opens a report of the references to the target at the cursor (see below). |
-| `Show References Here (Filter)...` | Asks, in one dialog, for access kinds, functions, offsets or fields, text the expression must contain, whether to keep only unresolved references, and whether to show, highlight or export the result. |
-| `Show References to Selection` | Reports the references to any address of the selected range (for example an untyped buffer, or several variables at once). |
-| `Highlight References Here` | Colors every referencing instruction by its access kind. |
-| `Clear Highlights Here` | Removes only the highlights of the references to the target at the cursor (a type field too, with the cursor on `p->timeout`). |
-| `Clear All Highlights` | Removes every highlight set by Xref Inspector. |
-| `Export References Here...` | Writes the references to a JSON or CSV file. |
-| `Export References to Selection...` | Writes the references to the selected range to a JSON or CSV file. |
-| `Show Type Field References...` | Asks for a structure type and a member, then classifies every access to that member through any pointer (`p->timeout = 5` is a write). The result is shown, highlighted, exported, or used to clear the highlights of those accesses. |
-| `Find Enum Member Uses...` | Asks for an enumeration and a member (or all members), then reports the constants that use it. |
-| `Find Enum Member Uses (Filter)...` | The same search, limited to some functions, kinds of use, data variables or label text, then shown or exported. |
-| `Export Enum Member Uses...` | The same search, written to a JSON or CSV file. |
+| `Plugins > Xref Inspector > Show References Here` | Opens a report of the references to the target at the cursor (see below). |
+| `Plugins > Xref Inspector > Show References Here (Filter)...` | Asks, in one dialog, for access kinds, functions, offsets or fields, text the expression must contain, whether to keep only unresolved references, and whether to show, highlight or export the result. |
+| `Plugins > Xref Inspector > Show References to Selection` | Reports the references to any address of the selected range (for example an untyped buffer, or several variables at once). |
+| `Plugins > Xref Inspector > Highlight References Here` | Colors every referencing instruction by its access kind. |
+| `Plugins > Xref Inspector > Clear Highlights Here` | Removes only the highlights of the references to the target at the cursor (a type field too, with the cursor on `p->timeout`). |
+| `Plugins > Xref Inspector > Clear All Highlights` | Removes every highlight set by Xref Inspector. |
+| `Plugins > Xref Inspector > Export References Here...` | Writes the references to a JSON or CSV file. |
+| `Plugins > Xref Inspector > Export References to Selection...` | Writes the references to the selected range to a JSON or CSV file. |
+| `Plugins > Xref Inspector > Show Type Field References...` | Asks for a structure type and a member, then classifies every access to that member through any pointer (`p->timeout = 5` is a write). The result is shown, highlighted, exported, or used to clear the highlights of those accesses. |
+| `Plugins > Xref Inspector > Find Enum Member Uses...` | Asks for an enumeration and a member (or all members), then reports the constants that use it. |
+| `Plugins > Xref Inspector > Find Enum Member Uses (Filter)...` | The same search, limited to some functions, kinds of use, data variables or label text, then shown or exported. |
+| `Plugins > Xref Inspector > Export Enum Member Uses...` | The same search, written to a JSON or CSV file. |
 
 ### What "here" means
 
@@ -112,7 +119,7 @@ operand it is in:
 | `WRITE` | Memory at the address is stored to. | `[data_404000].d = 1` |
 | `ADDR_TAKEN` | The address is used as a value: assigned, passed as an argument, compared, returned, pushed or stored somewhere. | `rcx = &data_404000` |
 | `CALL` | The address is the destination of a call, tail call or jump. | `data_404000()` |
-| `UNKNOWN` | The use could not be classified (see below). Version 1.0 called this `DEREF`; that name is still accepted in settings. | |
+| `UNKNOWN` | The use could not be classified (see below). Earlier development builds called this `DEREF`; that name is still accepted in settings. | |
 
 * Pointer arithmetic is looked through: `[data_404000 + rax]` is a read or write of
   the target, `rcx = &data_404000 + 8` takes its address. A `LOAD_STRUCT` or
@@ -193,7 +200,10 @@ set with the architecture of each instruction (ARM and Thumb code in one functio
 told apart).
 
 The highlighted instructions are recorded in the view's metadata
-(`xref_inspector.highlights`), so they are saved with the database. `Clear All
+(`xref_inspector.state`), so they are saved with the database. A record left by an
+earlier version under `xref_inspector.highlights` is still read, and it is moved to
+`xref_inspector.state` the next time highlights are added or cleared, so highlights
+set before an update can still be removed. `Clear All
 Highlights` removes the recorded highlights that still have the color Xref Inspector
 gave them; `Clear Highlights Here` does the same for the references to one target
 only, found again with the same search (for a structure member: with the cursor on the
@@ -201,7 +211,9 @@ field, or through the `Clear the highlights of these references` output of `Show
 Field References...`). A highlight you changed afterwards is left as it is and no
 longer tracked.
 Highlights are applied inside `undoable_transaction()` when the view provides it, so
-one undo step reverts them. A damaged record is ignored with a warning in the log.
+one undo step reverts them. A damaged record is ignored with a warning in the log. A
+record written by a newer version of Xref Inspector is left unchanged: highlighting and
+clearing stop with a message until Xref Inspector is updated.
 
 ## Export
 
@@ -218,7 +230,7 @@ JSON (format version 2):
 {
   "format": "xref-inspector",
   "version": 2,
-  "generator": {"name": "Xref Inspector", "version": "1.1.0"},
+  "generator": {"name": "Xref Inspector", "version": "1.1.1"},
   "binary": {"file": "sample.exe", "sha256": "...", "view_type": "PE", "arch": "x86_64", "platform": "windows-x86_64"},
   "target": {"kind": "address", "start": "0x404000", "length": 32, "name": "config"},
   "search": {
@@ -257,17 +269,20 @@ change `complete`; check them when every access kind matters.
 `function` and `function_name` are `null` for a pointer in data;
 `offset` and `size` are `null` when they do not apply. A type-field export has a
 target of kind `"type-field"` whose `start` is the member's offset in the type.
+`binary.sha256` is the SHA-256 of the file at the path the database records, when that
+is a local file of at most 1 GiB; it is empty otherwise (the file is gone, or the path is
+a network or device path, which is never opened).
 
 CSV (comma separated, `"` quoting, CRLF line ends, UTF-8) has the columns
 `address,function,function_name,access,offset,size,field,il_level,expression`. A text
 cell that starts with `=`, `+`, `-`, `@` or `'` gets an extra leading `'` so that
 spreadsheet programs do not run it as a formula. The search and binary information of
-a CSV export is written next to it, in `<file>.csv.meta.json`.
+a CSV export is written next to it, in `<file>.csv.meta.json`; when that file exists
+without the CSV file, you are asked before it is replaced.
 
 For scripts, `xref_inspector.core.export` has strict readers for all of these
-(`loads_json`, `loads_csv`, `loads_csv_metadata`); they also read the version 1 files
-written by Xref Inspector 1.0, and reject malformed or oversized input with a
-`ParseError`.
+(`loads_json`, `loads_csv`, `loads_csv_metadata`); they also read export format
+version 1 files, and reject malformed or oversized input with a `ParseError`.
 
 ## Enumeration member uses
 
@@ -349,7 +364,50 @@ All settings are in `Settings > Xref Inspector`.
 | Enum Search Reads Data Variables | `xref_inspector.enumScanData` | on | Also read data variables typed with the enumeration. |
 | Enum Search Includes Composite Members | `xref_inspector.enumComposites` | on | Report constants equal to another member that contains the searched flags. |
 
-Searches run as cancellable background tasks.
+Searches run as cancellable background tasks. The structure and enumeration lists, and
+the function names typed in a filter dialog, are also looked up in a background task.
+
+## Limitations
+
+* The classification looks only at the referencing instruction. Data flow tells which
+  address an expression holds, but uses are not followed further: a pointer loaded into
+  a register is `ADDR_TAKEN` there, whatever is done with it later.
+* A data variable larger than 16 MiB is not taken whole: only the byte at the cursor is
+  inspected (select a range and use `Show References to Selection` instead).
+* A search stops at `Maximum References` reference sites, and an enumeration search at
+  `Maximum Instructions per Enum Search` instructions; the report and the export say so.
+* A reference export holds at most 500000 rows and is then marked incomplete; an
+  enumeration search lists at most 100000 uses and says so when it stops there.
+* Pointers in data are listed but not highlighted (they are not code).
+* With more than 1000 structure types, enumerations or members, you type the name (or
+  part of it) instead of choosing it from a list.
+* When two functions of different architectures start at the same address, a reference
+  from one instruction address is classified once.
+
+## Prior art
+
+Classifying cross-references by how they use their target is long-established work, and
+Xref Inspector gratefully follows the example of the tools that made it familiar:
+
+* [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (proprietary) records a type for
+  each cross-reference, such as read, write, offset (the address is taken), call and
+  jump.
+* [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National Security
+  Agency (Apache-2.0) gives each reference a `RefType`, such as `READ`, `WRITE`, `DATA`
+  and the call and jump flow types.
+* Binary Ninja's own Cross References panel, by Vector 35, lists the code and data
+  references to an address, a type or a structure member. Xref Inspector is built
+  entirely on the references and the IL that Binary Ninja provides.
+
+Our sincere thanks go to the authors of these tools. Xref Inspector is a modest,
+independent helper that covers a small part of the same ground inside Binary Ninja: it
+reads the IL of each referencing instruction to name the kind of access, the field and
+the width, can color and export what it finds, and lists the uses of enumeration
+members. It is not meant to replace any of these tools.
+
+No code from these projects is used; this implementation follows the public Binary
+Ninja API documentation. Xref Inspector is not affiliated with or endorsed by Hex-Rays,
+the National Security Agency or Vector 35.
 
 ## Development
 
@@ -364,6 +422,26 @@ The tests run without Binary Ninja, against the stand-in API in
 python -m pytest tests/
 ```
 
+`tests/test_api_conformance.py` compares the stand-in API, and the plugin's calls,
+with the Python sources of a local Binary Ninja installation (they are parsed, never
+imported). It is skipped when no installation is found.
+
+| Environment variable | Effect |
+|---|---|
+| `BN_API_PATH` | The directory that contains the `binaryninja` package to compare with (default: the usual installation folders). |
+
 ## License
 
-MIT. Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Two parts of this repository rely on material that Vector 35 publishes, with thanks;
+neither is part of the plugin itself:
+
+* `.github/workflows/release.yml` is the release workflow of Vector 35's
+  [sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), copied
+  unmodified as its header invites. Its notice is in `.github/PROVENANCE.md`.
+* The stand-in API in `tests/fake_binaryninja` was written for these tests and contains
+  no code of Binary Ninja, but it repeats the names, signatures and enumeration values of
+  the [Binary Ninja API](https://github.com/Vector35/binaryninja-api) (MIT License,
+  Copyright (c) 2015-2026 Vector 35 Inc) so that the tests can run without Binary Ninja.
+  Its notice is in `tests/fake_binaryninja/PROVENANCE.md`.
+
+MIT, see [LICENSE](LICENSE).

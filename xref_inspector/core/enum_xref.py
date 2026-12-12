@@ -546,6 +546,7 @@ def scan_enum_constants(
     preferred: str = "",
     max_results: int = DEFAULT_MAX_RESULTS,
     composites: bool = False,
+    matcher: EnumMatcher | None = None,
 ) -> EnumScan:
     """Like :func:`find_enum_member_uses` but returns an :class:`EnumScan` with details.
 
@@ -554,14 +555,22 @@ def scan_enum_constants(
     ``(address, constant)`` (the constant exactly as it appears in
     ``constants``) to its :class:`DisplayOverride`; other values are ignored.
     ``value=None`` finds the uses of every member (see :class:`EnumMatcher`).
+
+    ``matcher`` reuses an :class:`EnumMatcher` (and the decompositions it has
+    cached) instead of building a new one; ``value``, ``enum_members``,
+    ``flags``, ``width``, ``enum_name``, ``preferred`` and ``composites`` are
+    then taken from it and the arguments of the same names are not used.
     """
     if overrides is not None and not isinstance(overrides, Mapping):
         raise TypeError("overrides must be a mapping or None")
     if not _is_int(max_results) or max_results < 0:
         raise ValueError("max_results must be a non-negative integer")
-    matcher = EnumMatcher(
-        value, enum_members, flags=flags, width=width, enum_name=enum_name, preferred=preferred, composites=composites
-    )
+    if matcher is None:
+        matcher = EnumMatcher(
+            value, enum_members, flags=flags, width=width, enum_name=enum_name, preferred=preferred, composites=composites
+        )
+    elif not isinstance(matcher, EnumMatcher):
+        raise TypeError("matcher must be an EnumMatcher or None")
     found: dict[tuple[int, int, str], EnumMatch] = {}
     skipped = 0
     truncated = False
@@ -609,11 +618,13 @@ def find_enum_member_uses(
     preferred: str = "",
     max_results: int = DEFAULT_MAX_RESULTS,
     composites: bool = False,
+    matcher: EnumMatcher | None = None,
 ) -> list[tuple[int, str]]:
     """``(address, label)`` for every constant that uses the member with ``value``.
 
     ``constants`` holds ``(address, constant)`` pairs (or triples with a form);
     malformed entries are skipped.  The result is sorted and has no duplicates.
+    ``matcher`` is passed on to :func:`scan_enum_constants`.
 
     >>> members = {"FLAG_A": 1, "FLAG_B": 2, "FLAG_C": 4}
     >>> find_enum_member_uses(1, members, [(0x10, 1), (0x20, 3), (0x30, 2)])
@@ -630,6 +641,7 @@ def find_enum_member_uses(
         preferred=preferred,
         max_results=max_results,
         composites=composites,
+        matcher=matcher,
     )
     return sorted({(match.addr, match.label) for match in scan.matches})
 

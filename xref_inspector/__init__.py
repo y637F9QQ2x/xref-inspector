@@ -4,4 +4,4 @@
 touches the Binary Ninja API lives in ``bn_adapter`` and ``plugin``.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"

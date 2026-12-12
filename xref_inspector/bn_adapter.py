@@ -29,7 +29,7 @@ from .core.enum_xref import (
     extract_constants,
     resolve_member_values,
 )
-from .core.errors import ParseError
+from .core.errors import NewerVersionError, ParseError
 from .core.export import BinaryInfo, SearchInfo, Target
 from .core.filters import FunctionFilter, site_kinds, summarize
 from .core.iltree import (
@@ -57,12 +57,14 @@ from .core.models import (
 
 __all__ = [
     "LEDGER_KEY",
+    "LEGACY_LEDGER_KEY",
     "LOGGER_NAME",
     "ClearOutcome",
     "Collection",
     "EnumCollection",
     "EnumInfo",
     "HighlightOutcome",
+    "LedgerReadOnly",
     "Resolution",
     "SiteAccess",
     "StructInfo",
@@ -92,7 +94,11 @@ __all__ = [
 ]
 
 LOGGER_NAME = "Xref Inspector"
-LEDGER_KEY = "xref_inspector.highlights"
+LEDGER_KEY = "xref_inspector.state"
+"""View metadata key of the plugin's per-view state: the highlight record (versioned JSON, see ``core.ledger``)."""
+LEGACY_LEDGER_KEY = "xref_inspector.highlights"
+"""Key under which earlier versions of Xref Inspector stored the same record: still read, and carried over to
+:data:`LEDGER_KEY` (then removed) the next time the record is saved, so no recorded highlight is lost."""
 MAX_TARGET_LENGTH = 16 << 20
 """Largest data variable taken as a whole when the cursor is inside it."""
 MAX_RANGE_LENGTH = 1 << 32
@@ -101,9 +107,9 @@ MAX_LLILS_PER_SITE = 16
 MAX_MLILS_PER_LLIL = 64
 MAX_OPERANDS = 64
 MAX_LIST_OPERAND = 256
-MAX_ENUMS = 10_000
-MAX_STRUCTS = 10_000
 MAX_TYPE_SCAN = 1_000_000
+MAX_ENUMS = MAX_TYPE_SCAN
+MAX_STRUCTS = MAX_TYPE_SCAN
 MAX_FUNCTION_SCAN = 2_000_000
 MAX_TOKENS = 512
 MAX_REFERENCED = 16
@@ -1488,43 +1494,107 @@ def clear_highlights(bv: Any, ledger: HighlightLedger, sites: set[tuple[int, int
     return outcome
 
 
-def load_ledger(bv: Any) -> tuple[HighlightLedger, str | None]:
-    """The stored highlight record and a warning when it had to be ignored."""
+class LedgerReadOnly(Exception):
+    """The stored highlight record was written by a newer Xref Inspector: it must be neither used nor replaced."""
+
+
+def _read_ledger(bv: Any, key: str, what: str) -> tuple[HighlightLedger | None, str | None]:
+    """The record stored under ``key`` (``None`` when there is none or it is unusable) and a warning.
+
+    Raises :class:`LedgerReadOnly` for a record written by a newer Xref Inspector.
+    """
     try:
-        raw = bv.query_metadata(LEDGER_KEY)
+        raw = bv.query_metadata(key)
     except KeyError:
-        return HighlightLedger(), None
+        return None, None
     except Exception as exc:
-        return HighlightLedger(), f"could not read the highlight record ({type(exc).__name__})"
+        return None, f"could not read {what} ({type(exc).__name__})"
     if isinstance(raw, (bytes, bytearray)):
         data: str | bytes = bytes(raw)
     elif isinstance(raw, str):
         data = raw
     else:
-        return HighlightLedger(), "the stored highlight record has an unexpected type and was ignored"
+        return None, f"{what} has an unexpected type and was ignored"
     try:
         return HighlightLedger.from_json(data), None
+    except NewerVersionError as exc:
+        raise LedgerReadOnly(str(exc)) from None
     except ParseError as exc:
-        return HighlightLedger(), f"the stored highlight record is damaged and was ignored ({exc})"
+        return None, f"{what} is damaged and was ignored ({exc})"
+
+
+def load_ledger(bv: Any) -> tuple[HighlightLedger, str | None]:
+    """The stored highlight record and a warning when (part of) it had to be ignored.
+
+    The record of an earlier version (:data:`LEGACY_LEDGER_KEY`) is read too and
+    merged in (an entry under :data:`LEDGER_KEY` wins for the same site), so
+    highlights recorded before an upgrade can still be cleared; :func:`save_ledger`
+    then moves the merged record to :data:`LEDGER_KEY`.
+
+    Raises :class:`LedgerReadOnly` when a newer Xref Inspector wrote either record,
+    so that the caller leaves both unchanged instead of overwriting them.
+    """
+    current, warning = _read_ledger(bv, LEDGER_KEY, "the stored highlight record")
+    legacy, legacy_warning = _read_ledger(bv, LEGACY_LEDGER_KEY, f"the highlight record of an earlier version ({LEGACY_LEDGER_KEY})")
+    warnings = [text for text in (warning, legacy_warning) if text]
+    ledger = current if current is not None else HighlightLedger()
+    if legacy is not None and len(legacy):
+        known = ledger.lookup()
+        extra = [entry for entry in legacy.entries if entry.site not in known]
+        room = MAX_LEDGER_ENTRIES - len(ledger)
+        if len(extra) > room:
+            warnings.append(
+                f"{len(extra) - room} highlights of the record of an earlier version could not be carried over "
+                "(the highlight record is full)"
+            )
+            extra = extra[: max(room, 0)]
+        ledger = ledger.merged(extra)
+    return ledger, ("; ".join(warnings) or None)
+
+
+def _remove_metadata_key(bv: Any, key: str) -> None:
+    remove = _attr(bv, "remove_metadata")
+    if callable(remove):
+        try:
+            remove(key)
+        except KeyError:
+            pass
+
+
+def _has_metadata_key(bv: Any, key: str) -> bool:
+    try:
+        bv.query_metadata(key)
+    except KeyError:
+        return False
+    except Exception:
+        return True  # unreadable, but present: still removed after a migration
+    return True
 
 
 def save_ledger(bv: Any, ledger: HighlightLedger) -> None:
-    """Store ``ledger`` in the view metadata (an empty record removes the key)."""
+    """Store ``ledger`` in the view metadata (an empty record removes the key).
+
+    The record has then been carried over from :data:`LEGACY_LEDGER_KEY` (see
+    :func:`load_ledger`), so that key is removed, but only after the new record
+    was stored.
+    """
     if len(ledger) == 0:
-        remove = _attr(bv, "remove_metadata")
-        if callable(remove):
-            try:
-                remove(LEDGER_KEY)
-            except KeyError:
-                pass
-        return
-    bv.store_metadata(LEDGER_KEY, ledger.to_json())
+        _remove_metadata_key(bv, LEDGER_KEY)
+    else:
+        bv.store_metadata(LEDGER_KEY, ledger.to_json())
+    if _has_metadata_key(bv, LEGACY_LEDGER_KEY):
+        try:
+            _remove_metadata_key(bv, LEGACY_LEDGER_KEY)
+        except Exception as exc:
+            log_warn(f"could not remove the highlight record of an earlier version ({type(exc).__name__})")
 
 
 # ------------------------------------------------------------------ provenance
 
 
 def _file_sha256(path: str) -> str:
+    if path.replace("\\", "/").startswith("//"):
+        return ""  # UNC or device path: never reach the network
     try:
         if not os.path.isfile(path) or os.path.getsize(path) > MAX_HASH_BYTES:
             return ""
@@ -1543,7 +1613,7 @@ def binary_info(bv: Any, *, hash_file: bool = True) -> BinaryInfo:
     path = path if isinstance(path, str) else ""
     platform = _safe(lambda: bv.platform)
     return BinaryInfo(
-        file=clean_text(os.path.basename(path), MAX_NAME_TEXT),
+        file=clean_text(path.replace("\\", "/").rsplit("/", 1)[-1], MAX_NAME_TEXT),
         sha256=_file_sha256(path) if path and hash_file else "",
         view_type=clean_text(_safe(lambda: str(bv.view_type), ""), MAX_NAME_TEXT),
         arch=clean_text(_arch_name(_safe(lambda: bv.arch)), MAX_NAME_TEXT),
@@ -1843,13 +1913,22 @@ def _type_enum_name(bv: Any, typ: Any) -> str:
     return ""
 
 
-def _enum_slots(bv: Any, typ: Any, enum_name: str, base: int, limit: int) -> list[tuple[int, int]]:
-    """``(address, width)`` of every slot of type ``enum_name`` inside a variable of type ``typ`` at ``base``."""
+def _enum_slots(
+    bv: Any, typ: Any, enum_name: str, base: int, limit: int, cancelled: Cancelled | None = None
+) -> list[tuple[int, int]]:
+    """``(address, width)`` of every slot of type ``enum_name`` inside a variable of type ``typ`` at ``base``.
+
+    The elements of an array are only expanded when they can hold a slot: the
+    enumeration itself, a structure or an array (a ``char[N]`` string is never
+    walked element by element).  ``cancelled`` is polled every 1024 steps.
+    """
     slots: list[tuple[int, int]] = []
     stack: list[tuple[Any, int, int]] = [(typ, base, 0)]
     budget = MAX_LAYOUT_NODES
     while stack and len(slots) < limit and budget > 0:
         budget -= 1
+        if budget % 1024 == 0 and cancelled is not None and _safe(cancelled, False):
+            break
         current, address, depth = stack.pop()
         if _type_enum_name(bv, current) == enum_name:
             width = _type_width(_resolve_named(bv, current))
@@ -1871,6 +1950,13 @@ def _enum_slots(bv: Any, typ: Any, enum_name: str, base: int, limit: int) -> lis
             count = _safe(lambda: int(resolved.count))
             width = _type_width(_resolve_named(bv, element)) if element is not None else 0
             if element is not None and _is_int(count) and width > 0:
+                # A scalar element that is not the enumeration yields no slot: skip the
+                # whole array instead of popping each element (same result, less work).
+                if _type_enum_name(bv, element) != enum_name and _type_class(_resolve_named(bv, element)) not in (
+                    "StructureTypeClass",
+                    "ArrayTypeClass",
+                ):
+                    continue
                 for index in range(min(count, limit - len(slots))):
                     stack.append((element, address + index * width, depth + 1))
     return slots
@@ -1891,7 +1977,7 @@ def _collect_data(
         if count >= MAX_DATA_VARS:
             out.truncated = True
             break
-        if count % 4096 == 4095 and cancelled is not None and _safe(cancelled, False):
+        if cancelled is not None and _safe(cancelled, False):
             out.cancelled = True
             break
         if not isinstance(item, tuple) or len(item) != 2 or not _is_address(item[0]):
@@ -1902,7 +1988,7 @@ def _collect_data(
             continue
         out.data_variables += 1
         try:
-            slots = _enum_slots(bv, typ, enum_name, address, MAX_DATA_SLOTS)
+            slots = _enum_slots(bv, typ, enum_name, address, MAX_DATA_SLOTS, cancelled)
         except Exception:
             out.errors += 1
             continue
@@ -1913,3 +1999,7 @@ def _collect_data(
             value = int.from_bytes(bytes(raw), "little" if little else "big")
             if matcher.label_for(value) is not None and out.add(slot, value, FORM_PLAIN, seen):
                 out.data_addresses.add(slot)
+    else:
+        # _enum_slots stops early when cancelled: a cut last variable must not look complete.
+        if cancelled is not None and _safe(cancelled, False):
+            out.cancelled = True

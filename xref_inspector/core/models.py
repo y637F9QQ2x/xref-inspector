@@ -53,8 +53,8 @@ class AccessKind(enum.Enum):
         The reference was found but how it uses the address could not be
         determined (unknown operations or intrinsics, unimplemented memory
         accesses, or no IL expression matched the address).  This is the
-        conservative default.  ``DEREF`` (the name used by version 1.0) is an
-        alias of this member.
+        conservative default.  ``DEREF`` (the pre-release name) is an alias of
+        this member.
     """
 
     READ = "READ"
@@ -62,7 +62,7 @@ class AccessKind(enum.Enum):
     ADDR_TAKEN = "ADDR_TAKEN"
     CALL = "CALL"
     UNKNOWN = "UNKNOWN"
-    DEREF = "UNKNOWN"  # alias kept for version 1.0 callers
+    DEREF = "UNKNOWN"  # the DEREF alias (pre-release name), kept for old settings and callers
 
     @property
     def label(self) -> str:

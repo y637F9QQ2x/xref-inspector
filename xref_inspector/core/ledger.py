@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterable
 
-from .errors import LimitExceeded, ParseError
+from .errors import LimitExceeded, NewerVersionError, ParseError
 from .models import MAX_ADDRESS, AccessKind, format_address
 from .strictjson import load_json
 
@@ -176,13 +176,19 @@ class HighlightLedger:
 
     @classmethod
     def from_json(cls, data: str | bytes) -> HighlightLedger:
-        """Strict reader for :meth:`to_json`; raises :class:`ParseError` for any defect."""
+        """Strict reader for :meth:`to_json`; raises :class:`ParseError` for any defect.
+
+        A record of a newer format version raises :class:`NewerVersionError` (a
+        :class:`ParseError`), so that callers can keep it instead of replacing it.
+        """
         document = load_json(data, max_bytes=_MAX_BYTES, max_depth=4, max_tokens=MAX_LEDGER_ENTRIES * 4 + 16)
         if not isinstance(document, dict) or set(document) != {"format", "version", "entries"}:
             raise ParseError("not a highlight ledger")
         if document["format"] != LEDGER_FORMAT:
             raise ParseError("not a highlight ledger")
         version = document["version"]
+        if isinstance(version, int) and not isinstance(version, bool) and version > LEDGER_VERSION:
+            raise NewerVersionError("the highlight record was written by a newer Xref Inspector")
         if not isinstance(version, int) or isinstance(version, bool) or version not in (1, LEDGER_VERSION):
             raise ParseError("unsupported highlight ledger version")
         width = 3 if version == 1 else 4

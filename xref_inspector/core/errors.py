@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ("LimitExceeded", "ParseError", "XrefInspectorError")
+__all__ = ("LimitExceeded", "NewerVersionError", "ParseError", "XrefInspectorError")
 
 
 class XrefInspectorError(Exception):
@@ -15,3 +15,7 @@ class ParseError(XrefInspectorError, ValueError):
 
 class LimitExceeded(ParseError):
     """Input is larger than a hard limit (size, item count or nesting depth)."""
+
+
+class NewerVersionError(ParseError):
+    """A stored record was written by a newer Xref Inspector."""

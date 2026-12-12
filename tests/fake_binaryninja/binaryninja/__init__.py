@@ -7,6 +7,10 @@ Names, signatures and enum values follow the real API (revision 775c3b5e of
 plain ``int`` (as the real ctypes structure does), ``get_code_refs`` is a lazy
 generator honouring ``max_items``, and so on.  Everything records what happened
 so tests can assert on it.  ``reset()`` forgets all global state.
+
+No Binary Ninja code is copied here; the names, signatures and enum values come
+from the public ``binaryninja-api`` (MIT License, Vector 35 Inc).  See
+``tests/fake_binaryninja/PROVENANCE.md`` for its notice.
 """
 
 from __future__ import annotations

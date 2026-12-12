@@ -9,7 +9,7 @@ import binaryninja as bn
 import pytest
 
 from xref_inspector.core import ledger as ledger_module
-from xref_inspector.core.errors import LimitExceeded, ParseError
+from xref_inspector.core.errors import LimitExceeded, NewerVersionError, ParseError
 from xref_inspector.core.ledger import (
     COLOR_BY_KIND,
     HIGHLIGHT_COLORS,
@@ -148,6 +148,24 @@ def _document(**changes):
 def test_from_json_rejects_malformed_records(document):
     with pytest.raises(ParseError):
         HighlightLedger.from_json(json.dumps(document))
+
+
+def test_newer_records_raise_newer_version_error():
+    # A record of a later format is not damaged: callers keep it instead of replacing it.
+    for document in (
+        {"format": LEDGER_FORMAT, "version": 3, "entries": []},
+        {"format": LEDGER_FORMAT, "version": 7, "entries": [["0x10", "0x14", RED, "", "new field"]]},
+    ):
+        with pytest.raises(NewerVersionError) as caught:
+            HighlightLedger.from_json(json.dumps(document))
+        assert isinstance(caught.value, ParseError)
+    for version in (0, -1, True, "3", None):  # not a newer version: an ordinary defect
+        with pytest.raises(ParseError) as plain:
+            HighlightLedger.from_json(json.dumps(_document(version=version)))
+        assert not isinstance(plain.value, NewerVersionError)
+    with pytest.raises(ParseError) as other:
+        HighlightLedger.from_json(json.dumps({"format": "something-else", "version": 3, "entries": []}))
+    assert not isinstance(other.value, NewerVersionError)
 
 
 @pytest.mark.parametrize("text", ["", "{", "null", '{"format": "xref-inspector-highlights", "version": 1.0, "entries": []}', "[" * 10 + "]" * 10])
