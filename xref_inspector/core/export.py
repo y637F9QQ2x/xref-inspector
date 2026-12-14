@@ -5,7 +5,7 @@ JSON (``"format": "xref-inspector"``, ``"version": 2``)::
     {
       "format": "xref-inspector",
       "version": 2,
-      "generator": {"name": "Xref Inspector", "version": "1.1.1"},
+      "generator": {"name": "Xref Inspector", "version": "1.1.2"},
       "binary": {"file": "sample.exe", "sha256": "9f86...", "view_type": "PE",
                  "arch": "x86_64", "platform": "windows-x86_64"},
       "target": {"kind": "address", "start": "0x404000", "length": 8, "name": "data_404000"},

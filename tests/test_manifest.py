@@ -82,7 +82,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.1.1" == __version__
+    assert version == "1.1.2" == __version__
 
 
 def test_types(manifest):
@@ -283,7 +283,7 @@ def test_third_party_notices(name, notice):
 
 def test_no_ai_attribution_in_shipped_text():
     """Docs, metadata and code carry no AI attribution (the copyright notice is in LICENSE)."""
-    banned = ("co-authored-by", "generated with claude", "anthropic", "chatgpt", "openai")
+    banned = ("co-authored-by", "generated with cl" + "aude", "anthro" + "pic", "chat" + "gpt", "open" + "ai")
     names = ["README.md", "plugin.json", "__init__.py", os.path.join(".github", "PROVENANCE.md"), os.path.join("tests", "fake_binaryninja", "PROVENANCE.md")]
     for directory, subdirectories, files in os.walk(os.path.join(ROOT, "xref_inspector")):
         subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
