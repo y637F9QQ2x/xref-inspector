@@ -151,3 +151,17 @@ def test_enum_scan_reads_only_the_chosen_functions(view):
 @pytest.mark.parametrize("names", [None, (), [None], ["", "x"]])
 def test_name_parts_reject_unusable_names(names):
     assert adapter._name_parts(names) == []
+
+
+def test_struct_offset_tokens_near_the_top_of_the_address_space(view):
+    # Regression: a negative offset in two's complement built a TypeField whose target raised ValueError.
+    main = _view_with_config(view)
+    top = adapter.MAX_ADDRESS - 7  # 0xfffffffffffffff8
+    found = adapter.cursor_type_fields(view, 0x900000, ["Config", ".__offset(-0x8)"], top, "", offset_token=True, size=16)
+    assert found == []
+    fits = adapter.cursor_type_fields(view, 0x900000, ["Config", ".__offset(-0x8)"], top, "", offset_token=True, size=8)
+    assert [item.target.end for item in fits] == [adapter.MAX_ADDRESS + 1]
+    view.add_type_field_ref("Config", top, main, 0x401050, 16)
+    assert adapter.cursor_type_fields(view, 0x401050, [], top, ".o", offset_token=True, size=16) == []
+    recorded = adapter.cursor_type_fields(view, 0x401050, [], top, ".q", offset_token=True, size=8)
+    assert [item.target.end for item in recorded] == [adapter.MAX_ADDRESS + 1]

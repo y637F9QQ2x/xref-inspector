@@ -996,3 +996,22 @@ def test_log_helpers_survive_old_logging_signatures(monkeypatch):
     adapter.log_error("ignored")
     monkeypatch.delattr(bn, "log_info")
     adapter.log_info("nowhere to go")
+
+
+def test_collect_enum_constants_polls_cancellation_often_when_slow(view, monkeypatch):
+    # Regression: with a slow matcher, cancellation was polled only every 4096 instructions.
+    main, _ = _flags_view(view)
+    matcher = EnumMatcher(1, {"FLAG_A": 1, "FLAG_B": 2, "FLAG_C": 4})
+    for index in range(5000):
+        main.set_tokens(0x410000 + index * 4, _mov(9))
+    monkeypatch.setattr(adapter, "ENUM_CANCEL_SECONDS", 0.0)
+    calls = []
+
+    def cancel_after_the_function_check():
+        calls.append(1)
+        return len(calls) >= 2
+
+    stopped = adapter.collect_enum_constants(view, matcher, max_instructions=100_000, cancelled=cancel_after_the_function_check)
+    assert stopped.cancelled and stopped.instructions == adapter.ENUM_CANCEL_POLL
+    poll = adapter._CancelPoll(None)
+    assert not poll.stop(4096)

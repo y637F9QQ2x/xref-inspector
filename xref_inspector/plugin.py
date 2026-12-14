@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import tempfile
 import threading
 import traceback
@@ -595,13 +596,53 @@ def _discard_own_temporary(temporary: str, directory: str) -> None:
         adapter.log_warn(f"could not remove the temporary file {temporary}: {exc}")
 
 
+_UMASK_LOCK = threading.Lock()
+
+
+def _current_umask() -> int:
+    """The process umask (read by setting it and restoring it at once).
+
+    The value set for that moment is the most restrictive one, so a file another
+    thread happens to create in between is never more accessible than intended.
+    """
+    with _UMASK_LOCK:
+        mask = os.umask(0o077)
+        os.umask(mask)
+    return mask
+
+
+def _export_mode(path: str) -> int | None:
+    """Permission bits for a file written to ``path``: those of the file it replaces, else ``0o666`` less the umask.
+
+    ``None`` on Windows, where ``tempfile.mkstemp``'s file already has the usual access.
+    """
+    if os.name == "nt":
+        return None
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return 0o666 & ~_current_umask()
+
+
 def _write_atomic(path: str, text: str) -> None:
-    """Write ``text`` to ``path`` through a temporary file in the same directory, so a failure leaves no partial file."""
+    """Write ``text`` to ``path`` through a temporary file in the same directory, so a failure leaves no partial file.
+
+    ``tempfile.mkstemp`` creates the temporary file with mode ``0o600``; it gets the
+    mode of the file it replaces (or the umask default) before it takes its place.
+    That permission change is best-effort: a file system that refuses it (some
+    network or FUSE mounts) still gets the export, with the temporary file's mode.
+    """
     directory = os.path.dirname(os.path.abspath(path))
     handle, temporary = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
             stream.write(text)
+        mode = _export_mode(path)
+        if mode is not None:
+            try:
+                os.chmod(temporary, mode)
+            except OSError as exc:
+                adapter.log_warn(f"could not set the permissions of {path}: {exc}")
         os.replace(temporary, path)
     except BaseException:
         _discard_own_temporary(temporary, directory)
@@ -946,7 +987,7 @@ _OUTPUTS = (("report", "Show the report"), ("highlight", "Highlight the instruct
 _FIELD_OUTPUTS = _OUTPUTS + (("clear", "Clear the highlights of these references"),)
 
 
-def _filter_form(bv: Any) -> tuple[XrefFilter, str, tuple[str, ...]] | None:
+def _filter_form(bv: Any, cancelled: Callable[[], bool] | None = None) -> tuple[XrefFilter, str, tuple[str, ...]] | None:
     """Ask for the filter criteria and the output in one dialog (``None``: cancelled or invalid)."""
     boxes = [bn.CheckboxField(f"{kind.value} ({kind.label})", True) for kind in ACCESS_KINDS]
     functions = bn.TextLineField("Only in these functions (names or 0x addresses, comma separated; empty for all)")
@@ -958,7 +999,7 @@ def _filter_form(bv: Any) -> tuple[XrefFilter, str, tuple[str, ...]] | None:
     if not bn.get_form_input(fields, f"{TITLE}: Filter"):
         return None
     kinds = frozenset(kind for kind, box in zip(ACCESS_KINDS, boxes) if box.result)
-    parsed = _function_list(bv, functions.result)
+    parsed = _function_list(bv, functions.result, cancelled)
     if parsed is None:
         return None
     starts, labels, notes = parsed
@@ -976,10 +1017,13 @@ def _choice_index(value: object, count: int) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < count else 0
 
 
-def _function_list(bv: Any, raw: object) -> tuple[frozenset[int] | None, tuple[str, ...], tuple[str, ...]] | None:
+def _function_list(
+    bv: Any, raw: object, cancelled: Callable[[], bool] | None = None
+) -> tuple[frozenset[int] | None, tuple[str, ...], tuple[str, ...]] | None:
     """The functions a filter dialog's function list names: (starts or ``None`` for all, labels, notes).
 
-    ``None`` (after a message) when the list is invalid or matches no function.
+    ``None`` (after a message) when the list is invalid or matches no function,
+    and (silently) when ``cancelled`` stopped the lookup.
     """
     try:
         spec = parse_function_filter((_as_text(raw) or "").strip())
@@ -988,7 +1032,10 @@ def _function_list(bv: Any, raw: object) -> tuple[frozenset[int] | None, tuple[s
         return None
     if spec.empty:
         return None, (), ()
-    found, unresolved_names = adapter.resolve_function_filter(bv, spec)
+    try:
+        found, unresolved_names = adapter.resolve_function_filter(bv, spec, cancelled)
+    except adapter.ListingCancelled:
+        return None
     if not found:
         _message("No function matches " + ", ".join(clean_text(item, 80) for item in unresolved_names), error=True)
         return None
@@ -1010,7 +1057,7 @@ def show_references_filtered(bv: Any, addr: int) -> None:
         return
 
     def work(task: _Task) -> None:
-        form = _filter_form(bv)
+        form = _filter_form(bv, task.is_cancelled)
         if form is None:
             return
         xfilter, output, filter_notes = form
@@ -1171,7 +1218,10 @@ def show_type_field_references(bv: Any) -> None:
     options = read_options()
 
     def work(task: _Task) -> None:
-        structs = adapter.list_structures(bv)
+        try:
+            structs = adapter.list_structures(bv, cancelled=task.is_cancelled)
+        except adapter.ListingCancelled:
+            return
         if not structs:
             _message("This view defines no structure types.")
             return
@@ -1210,8 +1260,11 @@ class _EnumChoice:
     value: int | None
 
 
-def _choose_enum_member(bv: Any) -> _EnumChoice | None:
-    enums = adapter.list_enums(bv)
+def _choose_enum_member(bv: Any, cancelled: Callable[[], bool] | None = None) -> _EnumChoice | None:
+    try:
+        enums = adapter.list_enums(bv, cancelled=cancelled)
+    except adapter.ListingCancelled:
+        return None
     if not enums:
         _message("This view defines no enumeration types.")
         return None
@@ -1272,7 +1325,8 @@ def _enum_search(
         overrides=collection.overrides,
         preferred=choice.member,
         composites=options.enum_composites,
-        matcher=matcher,  # built with the same arguments; its cache already holds every constant
+        matcher=matcher,  # built with the same arguments; its cache already holds most constants
+        cancelled=task.is_cancelled,
     )
     which = "chosen function" if functions is not None else "function"
     read = f"Scanned {plural(collection.instructions, 'instruction')} in {plural(collection.function_count, which)}"
@@ -1292,7 +1346,7 @@ def _enum_search(
         notes.append("All members: constants equal to a member (other than 0) or, for flags, an OR of members.")
     if collection.truncated:
         notes.append(f"The search stopped after {options.max_instructions} instructions ({_setting_ref(KEY_MAX_INSTRUCTIONS)}).")
-    if collection.cancelled:
+    if collection.cancelled or scan.cancelled:
         notes.append("The search was cancelled; the results are incomplete.")
     if scan.truncated:
         notes.append(f"The list stops at {plural(scan.max_results, 'match', 'matches')}; there may be more.")
@@ -1396,7 +1450,7 @@ def find_enum_member_uses(bv: Any) -> None:
     options = read_options()
 
     def work(task: _Task) -> None:
-        choice = _choose_enum_member(bv)
+        choice = _choose_enum_member(bv, task.is_cancelled)
         if choice is None:
             return
         task.report(f"{TITLE}: uses of {_enum_subject(choice)}")
@@ -1408,7 +1462,7 @@ def find_enum_member_uses(bv: Any) -> None:
 _ENUM_OUTPUTS = (("report", "Show the report"), ("json", "Export to JSON..."), ("csv", "Export to CSV..."))
 
 
-def _enum_filter_form(bv: Any) -> tuple[EnumFilter, str, tuple[str, ...]] | None:
+def _enum_filter_form(bv: Any, cancelled: Callable[[], bool] | None = None) -> tuple[EnumFilter, str, tuple[str, ...]] | None:
     """Ask for the enumeration filter and the output in one dialog (``None``: cancelled or invalid)."""
     boxes = [bn.CheckboxField(FORM_NAMES[form], True) for form in FORMS]
     functions = bn.TextLineField("Only in these functions (names or 0x addresses, comma separated; empty for all)")
@@ -1418,7 +1472,7 @@ def _enum_filter_form(bv: Any) -> tuple[EnumFilter, str, tuple[str, ...]] | None
     fields: list[Any] = ["Uses"] + boxes + [None, functions, data, text, None, output]
     if not bn.get_form_input(fields, f"{TITLE}: Filter Enum Member Uses"):
         return None
-    parsed = _function_list(bv, functions.result)
+    parsed = _function_list(bv, functions.result, cancelled)
     if parsed is None:
         return None
     starts, labels, notes = parsed
@@ -1433,10 +1487,10 @@ def find_enum_member_uses_filtered(bv: Any) -> None:
     options = read_options()
 
     def work(task: _Task) -> None:
-        choice = _choose_enum_member(bv)
+        choice = _choose_enum_member(bv, task.is_cancelled)
         if choice is None:
             return
-        form = _enum_filter_form(bv)
+        form = _enum_filter_form(bv, task.is_cancelled)
         if form is None:
             return
         efilter, output, notes = form
@@ -1458,7 +1512,7 @@ def export_enum_member_uses(bv: Any) -> None:
     options = read_options()
 
     def work(task: _Task) -> None:
-        choice = _choose_enum_member(bv)
+        choice = _choose_enum_member(bv, task.is_cancelled)
         if choice is None:
             return
         fmt = _ask_format()

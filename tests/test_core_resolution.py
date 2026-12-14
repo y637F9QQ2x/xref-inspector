@@ -357,6 +357,47 @@ def test_nested_struct_fields_use_the_outer_offset():
     assert len(find_field_accesses(no_offset, 4).references) == 1
 
 
+def typed_field(op, offset, type_name, src=None, size=4):
+    return node(op, ("src", src or var("p", op="HLIL_VAR")), ints=(("offset", offset),), size=size, label=type_name)
+
+
+def test_field_accesses_of_another_structure_type_are_dropped():
+    # a->timeout = b->count with A.timeout and B.count both at offset 4
+    both = node("HLIL_ASSIGN", ("dest", typed_field("HLIL_DEREF_FIELD", 4, "A")), ("src", typed_field("HLIL_DEREF_FIELD", 4, "B")))
+    assert [ref.kinds for ref in find_field_accesses(both, 4, type_name="A").references] == [(W,)]
+    assert [ref.kinds for ref in find_field_accesses(both, 4, type_name="B").references] == [(R,)]
+    assert len(find_field_accesses(both, 4).references) == 2  # no type given: every access
+    assert len(find_field_accesses(both, 4, type_name="C").references) == 2  # no access names it: keep all
+    # an untyped access is kept beside a typed one
+    mixed = node("HLIL_ASSIGN", ("dest", typed_field("HLIL_DEREF_FIELD", 4, "A")), ("src", typed_field("HLIL_DEREF_FIELD", 4, "")))
+    assert len(find_field_accesses(mixed, 4, type_name="A").references) == 2
+    # MLIL [rax+8].q = [rcx+8].q
+    store = node(
+        "MLIL_STORE_STRUCT",
+        ("dest", var("rax")),
+        ("src", node("MLIL_LOAD_STRUCT", ("src", var("rcx")), ints=(("offset", 8),), size=8, label="Other")),
+        ints=(("offset", 8),),
+        size=8,
+        label="Config",
+    )
+    assert [ref.kinds for ref in find_field_accesses(store, 8, type_name="Config").references] == [(W,)]
+    with pytest.raises(TypeError):
+        find_field_accesses(both, 4, type_name=b"A")  # type: ignore[arg-type]
+
+
+def test_nested_field_types_use_the_outer_structure_for_the_outer_offset():
+    # p->a = p->inner.y with P.a at 4, P.inner at 0x10 and Inner.y at 4: y's own offset is Inner's
+    inner_y = typed_field("HLIL_STRUCT_FIELD", 4, "Inner", src=typed_field("HLIL_DEREF_FIELD", 0x10, "P", size=8))
+    assign = node("HLIL_ASSIGN", ("dest", typed_field("HLIL_DEREF_FIELD", 4, "P")), ("src", inner_y))
+    found = find_field_accesses(assign, 4, type_name="P").references
+    assert [(ref.leaf_op, ref.kinds) for ref in found] == [("HLIL_DEREF_FIELD", (W,))]
+    found = find_field_accesses(assign, 4, type_name="Inner").references
+    assert [(ref.leaf_op, ref.kinds) for ref in found] == [("HLIL_STRUCT_FIELD", (R,))]
+    # the outer offset of p->inner.y (0x10 + 4) is in P
+    found = find_field_accesses(assign, 0x14, type_name="P").references
+    assert [(ref.leaf_op, ref.kinds) for ref in found] == [("HLIL_STRUCT_FIELD", (R,))]
+
+
 @pytest.mark.parametrize(
     "op, expected",
     [

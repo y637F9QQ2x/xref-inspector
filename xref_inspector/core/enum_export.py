@@ -5,7 +5,7 @@ JSON (``"format": "xref-inspector-enum"``, ``"version": 1``)::
     {
       "format": "xref-inspector-enum",
       "version": 1,
-      "generator": {"name": "Xref Inspector", "version": "1.1.2"},
+      "generator": {"name": "Xref Inspector", "version": "1.1.3"},
       "enum": {"name": "Flags", "member": "FLAG_A", "value": "0x1"},
       "complete": true,
       "notes": ["Scanned 10 instructions in 1 function."],
@@ -39,7 +39,8 @@ from typing import Iterable, Mapping
 from .enum_xref import FORMS, DisplayKind, EnumMatch
 from .errors import LimitExceeded, ParseError
 from .models import MAX_ADDRESS, MAX_NAME_TEXT, NO_FUNCTION, clean_text, format_address, is_clean_text
-from .strictjson import decode_text, load_json
+from .export import CSV_LINE_WINDOW
+from .strictjson import check_line_lengths, decode_text, load_json
 
 __all__ = (
     "ENUM_CSV_HEADER",
@@ -326,6 +327,7 @@ def loads_enum_csv(data: str | bytes) -> EnumExport:
     text = decode_text(data, _MAX_INPUT_BYTES)
     if "\x00" in text:
         raise ParseError("the CSV text contains a NUL character")
+    check_line_lengths(text, CSV_LINE_WINDOW)
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     parsed = []
     try:

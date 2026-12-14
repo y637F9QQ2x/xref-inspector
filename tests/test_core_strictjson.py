@@ -121,3 +121,18 @@ def test_fuzz_random_bytes():
             load_json(data, **LIMITS)
         except ParseError:
             pass
+
+
+def test_check_line_lengths_bounds():
+    from xref_inspector.core.strictjson import check_line_lengths
+
+    window = 8
+    check_line_lengths("", window)
+    check_line_lengths("a" * 7 + "\r\n" + "b" * 7 + "\n" + "c" * 7, window)  # shorter lines pass
+    check_line_lengths("a" * 4 + "\r" + "b" * 7, window)  # CR alone ends a line
+    for offset in range(window):
+        with pytest.raises(LimitExceeded):  # 2 * window - 1 characters always fail
+            check_line_lengths("x" * offset + "\n" + "y" * (2 * window - 1) + "\n", window)
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            check_line_lengths("abc", bad)  # type: ignore[arg-type]

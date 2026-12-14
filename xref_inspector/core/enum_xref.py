@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from .models import MAX_ADDRESS, MAX_NAME_TEXT, clean_text, fit_unsigned, is_clean_text
 
@@ -71,6 +71,8 @@ MAX_CONSTANTS = 20_000_000
 DEFAULT_MAX_RESULTS = 100_000
 MAX_TOKENS_PER_INSTRUCTION = 4096
 _MAX_CACHE = 65536
+CANCEL_POLL = 1024
+"""Constants between two polls of the ``cancelled`` callback of :func:`scan_enum_constants`."""
 
 INTEGER_TOKEN_TYPES = frozenset(
     {"IntegerToken", "PossibleAddressToken", "CharacterConstantToken", "EnumerationMemberToken"}
@@ -348,6 +350,7 @@ class EnumMatcher:
             by_value.setdefault(member_value, name)
         self._by_value = by_value
         self._candidates = tuple((name, v) for v, name in by_value.items() if v != 0)
+        self._bit_index: tuple[int, ...] | None = None
         self.flags = is_flag_enum(v for _, v in members) if flags is None else flags
         self.target = None if value is None else fit_unsigned(value, self._bits)
         target_name = None
@@ -367,13 +370,45 @@ class EnumMatcher:
         self._target_parts = parts
         self._cache: dict[tuple[int, str], tuple[str, str] | None] = {}
 
+    def _within(self, constant: int) -> list[int]:
+        """Indexes (ascending) of the candidates whose bits all lie in ``constant``.
+
+        ``_bit_index[b]`` is a bit set of the candidates that have bit ``b``, so a
+        constant costs one OR per bit it lacks instead of a test per candidate.
+        """
+        index = self._bit_index
+        if index is None:
+            sets = [0] * self._bits
+            for position, (_, value) in enumerate(self._candidates):
+                remaining = value
+                while remaining:
+                    low = remaining & -remaining
+                    sets[low.bit_length() - 1] |= 1 << position
+                    remaining ^= low
+            index = self._bit_index = tuple(sets)
+        outside = 0
+        missing = ~constant & self._mask
+        while missing:
+            low = missing & -missing
+            outside |= index[low.bit_length() - 1]
+            missing ^= low
+        inside = ~outside & ((1 << len(self._candidates)) - 1)
+        digits = bin(inside)[:1:-1]  # bit i of ``inside`` is digits[i]
+        found = []
+        position = digits.find("1")
+        while position >= 0:
+            found.append(position)
+            position = digits.find("1", position + 1)
+        return found
+
     def _cover(
         self, constant: int, start: tuple[tuple[str, int], ...], exclude: int | None = None
     ) -> tuple[tuple[str, int], ...] | None:
+        candidates = self._candidates
         subset = [
-            (name, value, index)
-            for index, (name, value) in enumerate(self._candidates)
-            if value & ~constant == 0 and value != exclude
+            (candidates[index][0], candidates[index][1], index)
+            for index in self._within(constant)
+            if candidates[index][1] != exclude
         ]
         covered = 0
         for _, value in start:
@@ -522,6 +557,8 @@ class EnumScan:
     """Whether flag decomposition was used."""
     max_results: int = DEFAULT_MAX_RESULTS
     """The result limit the scan ran with."""
+    cancelled: bool = False
+    """True when ``cancelled`` stopped the scan; the matches are then incomplete."""
 
 
 def _constant_entry(entry: object) -> tuple[int, int, str] | None:
@@ -547,6 +584,7 @@ def scan_enum_constants(
     max_results: int = DEFAULT_MAX_RESULTS,
     composites: bool = False,
     matcher: EnumMatcher | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> EnumScan:
     """Like :func:`find_enum_member_uses` but returns an :class:`EnumScan` with details.
 
@@ -560,6 +598,9 @@ def scan_enum_constants(
     cached) instead of building a new one; ``value``, ``enum_members``,
     ``flags``, ``width``, ``enum_name``, ``preferred`` and ``composites`` are
     then taken from it and the arguments of the same names are not used.
+
+    ``cancelled`` is polled every :data:`CANCEL_POLL` constants; when it returns
+    true the scan stops with ``EnumScan.cancelled`` set.
     """
     if overrides is not None and not isinstance(overrides, Mapping):
         raise TypeError("overrides must be a mapping or None")
@@ -574,11 +615,15 @@ def scan_enum_constants(
     found: dict[tuple[int, int, str], EnumMatch] = {}
     skipped = 0
     truncated = False
+    stopped = False
     count = 0
     for entry in constants:
         count += 1
         if count > MAX_CONSTANTS:
             truncated = True
+            break
+        if cancelled is not None and count % CANCEL_POLL == 0 and cancelled():
+            stopped = True
             break
         parsed = _constant_entry(entry)
         if parsed is None:
@@ -603,7 +648,7 @@ def scan_enum_constants(
         display = override.kind if override is not None else DisplayKind.DEFAULT
         found[key] = EnumMatch(addr, normalized, label, display, found_form)
     matches = tuple(sorted(found.values(), key=lambda match: (match.addr, match.value, match.label, match.form)))
-    return EnumScan(matches, truncated, skipped, matcher.flags, max_results)
+    return EnumScan(matches, truncated, skipped, matcher.flags, max_results, stopped)
 
 
 def find_enum_member_uses(

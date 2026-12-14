@@ -464,6 +464,13 @@ _INTRINSIC_RULES: tuple[_IntrinsicRule, ...] = (
     (re.compile(r"_*(?:stl?xr[bh]?|stl?xp|stlr[bh]?|stllr[bh]?|stlur[bh]?)"), (), _W),
     # load-exclusive / load-acquire
     (re.compile(r"_*(?:ldx[rp][bh]?|ldax[rp][bh]?|ldar[bh]?|ldapr[bh]?|ldlar[bh]?|ldapur[bh]?)"), (), _R),
+    # x86 vector loads and stores whose pointer is not the first parameter (Intel signatures):
+    # _mm_mask_loadu_epi8(src, k, mem), _mm512_maskz_load_ps(k, mem), _mm_loadh_pi(a, mem),
+    # _mm_maskmoveu_si128(a, mask, mem)
+    (re.compile(r"_mm\d*_mask_loadu?_\w+"), ((2, _R),), _V),
+    (re.compile(r"_mm\d*_maskz_loadu?_\w+"), ((1, _R),), _V),
+    (re.compile(r"_mm_load[hl]_p[di]"), ((1, _R),), _V),
+    (re.compile(r"_mm_maskmoveu_si128|_m_maskmovq"), ((2, _W),), _V),
     # x86 vector stores and loads through a pointer (first parameter)
     (re.compile(r"_mm\d*_(?:mask_)?(?:store|storeu|stream|storel|storeh|maskstore|maskmoveu)\w*"), ((0, _W),), _V),
     (re.compile(r"_mm\d*_(?:mask_)?(?:load|loadu|loadl|loadh|lddqu|stream_load|maskload)\w*"), ((0, _R),), _V),

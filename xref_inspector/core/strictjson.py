@@ -17,7 +17,7 @@ from typing import Any
 
 from .errors import LimitExceeded, ParseError
 
-__all__ = ("MAX_INTEGER_DIGITS", "decode_text", "load_json")
+__all__ = ("MAX_INTEGER_DIGITS", "check_line_lengths", "decode_text", "load_json")
 
 MAX_INTEGER_DIGITS = 24
 
@@ -42,6 +42,22 @@ def decode_text(data: object, max_bytes: int) -> str:
             raise LimitExceeded(f"input is larger than {max_bytes} characters")
         return data[1:] if data.startswith("\ufeff") else data
     raise TypeError("input must be str or bytes")
+
+
+def check_line_lengths(text: str, window: int) -> None:
+    """Raise :class:`LimitExceeded` when ``text`` has a line much longer than ``window``.
+
+    ``text`` is cut into consecutive slices of ``window`` characters; a slice with
+    no CR or LF in it lies inside a line of at least ``window`` characters.  Shorter
+    lines always pass and lines of ``2 * window - 1`` or more always fail.  Line-based readers
+    (``csv``) call it first so that one hostile line cannot build a huge row.
+    """
+    if not isinstance(window, int) or isinstance(window, bool) or window < 1:
+        raise ValueError("window must be a positive integer")
+    for start in range(0, len(text) - window + 1, window):
+        end = start + window
+        if text.find("\n", start, end) < 0 and text.find("\r", start, end) < 0:
+            raise LimitExceeded(f"a line is longer than {window} characters")
 
 
 def _prescan(text: str, max_depth: int, max_tokens: int) -> None:

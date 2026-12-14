@@ -845,6 +845,14 @@ class FakeNamedTypeReference(FakeType):
         return bv.get_type_by_name(self.name)
 
 
+class FakePointerType(FakeType):
+    """A pointer; ``target`` is the pointee type, a read-only property in Binary Ninja."""
+
+    def __init__(self, target: Any, width: int = 8) -> None:
+        FakeType.__init__(self, TypeClass.PointerTypeClass, width)
+        self.target = target
+
+
 def int_type(width: int = 4) -> FakeType:
     """Test helper: an integer type of ``width`` bytes."""
     return FakeType(TypeClass.IntegerTypeClass, width)
@@ -973,8 +981,10 @@ class FakeILInstruction:
         possible: Any = None,
         intrinsic: str | None = None,
         constant_data: Any = None,
+        expr_type: Any = None,
     ) -> None:
         self._operation = _operation(op_name)
+        self.expr_type = expr_type
         self._operands = [(name, value_, type(value_).__name__) for name, value_ in operands]
         self.address = address
         self._text = text
@@ -1091,8 +1101,8 @@ def il(op_name: str, *operands: tuple[str, Any], address: int = 0, text: str | N
     """Test helper: an IL expression; ``operands`` are ``(name, value)`` pairs in operand order.
 
     Keyword arguments: ``size``, ``value`` (a :class:`RegisterValue` or an int,
-    taken as a constant pointer), ``possible``, ``intrinsic`` (a name) and
-    ``constant_data`` (a :class:`RegisterValue`).
+    taken as a constant pointer), ``possible``, ``intrinsic`` (a name),
+    ``constant_data`` (a :class:`RegisterValue`) and ``expr_type``.
     """
     if isinstance(kwargs.get("value"), int):
         kwargs["value"] = pointer_value(kwargs["value"])

@@ -561,3 +561,29 @@ def test_fuzz_json_reader_with_random_structures():
             loads_json(json.dumps(document))
         except ParseError:
             pass
+
+
+def _peak_memory(func):
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        func()
+    finally:
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    return peak
+
+
+def test_loads_csv_rejects_a_huge_line_before_building_it():
+    # Regression: one line of millions of commas made csv build a huge row first.
+    text = ",".join(CSV_HEADER) + "\r\n" + "," * 4_000_000
+
+    def load():
+        with pytest.raises(LimitExceeded, match="line"):
+            loads_csv(text)
+
+    assert _peak_memory(load) < 8 * 1024 * 1024
+    long_row = ",".join(CSV_HEADER) + "\r\n" + "0x1," * (export.CSV_LINE_WINDOW // 2) + "\r\n"
+    with pytest.raises(LimitExceeded):
+        loads_csv(long_row)

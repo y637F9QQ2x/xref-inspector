@@ -308,6 +308,33 @@ def test_collect_type_field_xrefs(field_view):
         adapter.collect_type_field_xrefs(field_view, "Config", "timeout", -1, 8)
 
 
+def test_type_field_xrefs_ignore_other_structures_at_the_same_offset(field_view):
+    # a->timeout = b->count with Config.timeout and Other.count both at offset 8
+    main = field_view.add_function(0x401000, "main")
+    config = bn.FakePointerType(bn.FakeNamedTypeReference("Config"))
+    other = bn.FakePointerType(bn.FakeNamedTypeReference("Other"))
+    dest = bn.il("HLIL_DEREF_FIELD", ("src", bn.il("HLIL_VAR", ("src", bn.Variable("a")), expr_type=config)), ("offset", 8), address=0x401010, size=8)
+    src = bn.il("HLIL_DEREF_FIELD", ("src", bn.il("HLIL_VAR", ("src", bn.Variable("b")), expr_type=other)), ("offset", 8), address=0x401010, size=8)
+    main.add_instruction(0x401010, hlil=bn.il("HLIL_ASSIGN", ("dest", dest), ("src", src), address=0x401010, text="a->timeout = b->count"))
+    # MLIL [rax+8].q = [rcx+8].q with a registered structure type and a named reference
+    registered = bn.FakeStructureType([("timeout", 8, bn.int_type(8))])
+    registered.registered_name = bn.FakeNamedTypeReference("Config")
+    load = bn.il("MLIL_LOAD_STRUCT", ("src", bn.il("MLIL_VAR", ("src", bn.Variable("rcx")), expr_type=other)), ("offset", 8), address=0x401020, size=8)
+    store = bn.il("MLIL_STORE_STRUCT", ("dest", bn.il("MLIL_VAR", ("src", bn.Variable("rax")), expr_type=bn.FakePointerType(registered))), ("offset", 8), ("src", load), address=0x401020, size=8, text="[rax+8].q = [rcx+8].q")
+    main.add_instruction(0x401020, mlil=store)
+    for address in (0x401010, 0x401020):
+        field_view.add_type_field_ref("Config", 8, main, address, 8)
+    collection = adapter.collect_type_field_xrefs(field_view, "Config", "timeout", 8, 8)
+    assert rows(collection) == [(0x401010, W, 0, 8, "timeout", "HLIL"), (0x401020, W, 0, 8, "timeout", "MLIL")]
+    # the structure itself (b.inner.count) names its type too, without a pointer
+    struct_field = bn.il("HLIL_STRUCT_FIELD", ("src", bn.il("HLIL_VAR", ("src", bn.Variable("s")), expr_type=bn.FakeNamedTypeReference("Other"))), ("offset", 8))
+    assert adapter.describe_il(struct_field).label == "Other"
+    assert adapter.describe_il(store).label == "Config" and adapter.describe_il(load).label == "Other"
+    untyped = bn.il("MLIL_LOAD_STRUCT", ("src", bn.il("MLIL_VAR", ("src", bn.Variable("rdx")), expr_type=bn.FakePointerType(bn.int_type(8)))), ("offset", 8))
+    assert adapter.describe_il(untyped).label == ""  # not a structure: kept as an unknown type
+    assert adapter.describe_il(bn.il("HLIL_DEREF_FIELD", ("src", bn.var("p", level="HLIL")), ("offset", 8))).label == ""
+
+
 def test_collect_type_field_xrefs_with_older_or_broken_apis(field_view, monkeypatch):
     main = field_view.add_function(0x401000, "main")
     main.add_instruction(0x401010, text="mov eax, [rcx]")
@@ -585,3 +612,32 @@ def test_enum_scan_of_data_survives_odd_types(view, monkeypatch):
     assert adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="E").errors == 1
     monkeypatch.setattr(adapter, "MAX_DATA_VARS", 0)
     assert adapter.collect_enum_constants(view, matcher, max_instructions=10, scan_data=True, enum_name="E").truncated
+
+
+def test_type_and_function_listings_can_be_cancelled(field_view, monkeypatch):
+    # Regression: the listings behind the type and function pickers ignored Cancel.
+    from xref_inspector.core.filters import parse_function_filter
+
+    for index in range(5):
+        field_view.define_type(f"S{index}", bn.FakeStructureType([("x", 0, bn.int_type(4))]))
+        field_view.define_enum(f"E{index}", [("A", 1)], width=4)
+        field_view.add_function(0x500000 + index * 0x100, f"f{index}")
+    monkeypatch.setattr(adapter, "CANCEL_POLL", 2)
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) >= 2
+
+    with pytest.raises(adapter.ListingCancelled):
+        adapter.list_structures(field_view, cancelled=cancel_on_second_poll)
+    assert len(polls) == 2
+    with pytest.raises(adapter.ListingCancelled):
+        adapter.list_enums(field_view, cancelled=lambda: True)
+    with pytest.raises(adapter.ListingCancelled):
+        adapter.resolve_function_filter(field_view, parse_function_filter("no_such_function"), cancelled=lambda: True)
+    # not cancelled: complete results, as without the callback
+    assert adapter.list_structures(field_view, cancelled=lambda: False) == adapter.list_structures(field_view)
+    assert adapter.list_enums(field_view, cancelled=lambda: False) == adapter.list_enums(field_view)
+    spec = parse_function_filter("no_such_function")
+    assert adapter.resolve_function_filter(field_view, spec, cancelled=lambda: False) == (set(), ["no_such_function"])

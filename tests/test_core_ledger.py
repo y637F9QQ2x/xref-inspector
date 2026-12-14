@@ -208,3 +208,27 @@ def test_fuzz_reader_only_raises_parse_errors():
         accepted += 1
         assert HighlightLedger.from_json(ledger.to_json()) == ledger
     assert accepted > 0
+
+
+def test_full_ledger_round_trips_at_the_entry_limit():
+    # Regression: the JSON token cap once assumed four tokens per entry, so any
+    # record over 66,668 entries that the plugin itself wrote failed to load.
+    limit = ledger_module.MAX_LEDGER_ENTRIES
+    color = max(sorted(HIGHLIGHT_COLORS), key=len)
+    arch = "a" * ledger_module.MAX_ARCH_NAME
+    top = MAX_ADDRESS - limit
+    full = HighlightLedger.of(HighlightEntry(MAX_ADDRESS, top + i, color, arch) for i in range(limit))
+    text = full.to_json()
+    assert len(text.encode("utf-8")) <= ledger_module._MAX_BYTES
+    assert HighlightLedger.from_json(text) == full
+
+
+def test_full_v1_ledger_loads_at_the_entry_limit():
+    limit = ledger_module.MAX_LEDGER_ENTRIES
+    document = {
+        "format": LEDGER_FORMAT,
+        "version": 1,
+        "entries": [["0x1000", hex(0x2000 + i), "RedHighlightColor"] for i in range(limit)],
+    }
+    loaded = HighlightLedger.from_json(json.dumps(document, separators=(",", ":")))
+    assert len(loaded) == limit

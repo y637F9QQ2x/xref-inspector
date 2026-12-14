@@ -12,7 +12,9 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import time
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable, Iterator
 
 import binaryninja as bn
@@ -118,6 +120,13 @@ MAX_LAYOUT_NODES = 100_000
 MAX_LAYOUT_MEMBERS = 4096
 MAX_DATA_VARS = 1_000_000
 MAX_DATA_SLOTS = 65_536
+ENUM_CANCEL_POLL = 256
+ENUM_CANCEL_SECONDS = 1.0
+"""The enumeration constant scan polls for cancellation every 4096 instructions, and every
+``ENUM_CANCEL_POLL`` once ``ENUM_CANCEL_SECONDS`` have passed since the last poll: classifying
+one constant of a large flag enumeration can take milliseconds."""
+CANCEL_POLL = 1024
+"""Types or functions between two cancellation polls of the listings."""
 MAX_HASH_BYTES = 1 << 30
 TREE_LIMITS = TreeLimits()
 ENUM_TREE_LIMITS = TreeLimits(max_nodes=4096, max_references=1)
@@ -485,6 +494,47 @@ _HLIL_CONTROL_OPS = frozenset(
 )
 _NESTED_STATEMENT_ROLES = frozenset({"body", "true", "false", "cases", "default"})
 _VALUE_TYPES = frozenset({"ConstantValue", "ConstantPointerValue", "ExternalPointerValue"})
+_FIELD_TYPE_OPERANDS = MappingProxyType(
+    {
+        "HLIL_DEREF_FIELD": ("src", True),
+        "HLIL_DEREF_FIELD_SSA": ("src", True),
+        "HLIL_STRUCT_FIELD": ("src", False),
+        "MLIL_LOAD_STRUCT": ("src", True),
+        "MLIL_LOAD_STRUCT_SSA": ("src", True),
+        "MLIL_STORE_STRUCT": ("dest", True),
+        "MLIL_STORE_STRUCT_SSA": ("dest", True),
+    }
+)
+"""Field accesses: the operand that holds the structure (or a pointer to it, when ``True``)."""
+
+
+def _type_name_of(value: Any) -> str:
+    """Name of a structure type (a named reference or a registered type), else ``""``."""
+    kind = _enum_name(_attr(value, "type_class"))
+    if kind == "NamedTypeReferenceClass":
+        name = _attr(value, "name")
+    elif kind == "StructureTypeClass":
+        name = _attr(_attr(value, "registered_name"), "name")
+    else:
+        return ""
+    text = _safe(lambda: str(name), "") if name is not None else ""
+    return clean_text(text, 256) if isinstance(text, str) else ""
+
+
+def _accessed_type_name(children: list[tuple[str, Any]], op: str) -> str:
+    """Name of the structure type that a field access accesses, else ``""``.
+
+    ``children`` are the access's ``(role, expression)`` operands; the type comes
+    from the ``expr_type`` of the operand holding the structure or its address.
+    """
+    role, pointer = _FIELD_TYPE_OPERANDS[op]
+    operand = next((child for name, child in children if name == role), None)
+    value = _attr(operand, "expr_type")
+    if pointer:
+        if _enum_name(_attr(value, "type_class")) != "PointerTypeClass":
+            return ""
+        value = _attr(value, "target")
+    return _type_name_of(value)
 
 
 def _register_value(value: Any) -> int | None:
@@ -554,6 +604,8 @@ def describe_il(obj: Any, *, values: bool = False) -> NodeInfo | None:
     if "INTRINSIC" in op:
         name = _safe(lambda: obj.intrinsic.name)
         label = clean_text(name, 256) if isinstance(name, str) else ""
+    elif op in _FIELD_TYPE_OPERANDS:
+        label = _accessed_type_name(children, op)
     value = _expression_value(obj) if values and op in VALUE_SOURCE_OPS else None
     return NodeInfo(
         op,
@@ -965,13 +1017,28 @@ class StructInfo:
     """The type's own name object (a ``QualifiedName`` keeps namespaces apart), for queries."""
 
 
-def list_structures(bv: Any, limit: int = MAX_STRUCTS) -> list[StructInfo]:
-    """The first ``limit`` structure and union types defined in ``bv``, sorted by name."""
+class ListingCancelled(Exception):
+    """A listing (types, functions) stopped because its ``cancelled`` callback said so."""
+
+
+def _stop_listing(count: int, cancelled: Cancelled | None) -> bool:
+    """Raise :class:`ListingCancelled` at item ``count`` when ``cancelled`` (polled every :data:`CANCEL_POLL`) says so."""
+    if cancelled is not None and count % CANCEL_POLL == 0 and _safe(cancelled, False):
+        raise ListingCancelled("the listing was cancelled")
+    return False
+
+
+def list_structures(bv: Any, limit: int = MAX_STRUCTS, cancelled: Cancelled | None = None) -> list[StructInfo]:
+    """The first ``limit`` structure and union types defined in ``bv``, sorted by name.
+
+    ``cancelled`` is polled every :data:`CANCEL_POLL` types; when it says so,
+    :class:`ListingCancelled` is raised.
+    """
     types = _safe(lambda: bv.types)
     items = _safe(lambda: list(types.items()), []) if types is not None else []
     result: list[StructInfo] = []
     for count, item in enumerate(items or []):
-        if count >= MAX_TYPE_SCAN:
+        if count >= MAX_TYPE_SCAN or _stop_listing(count + 1, cancelled):
             break
         if not isinstance(item, tuple) or len(item) != 2:
             continue
@@ -1089,6 +1156,8 @@ def _type_field_from_names(bv: Any, parts: list[str], value: Any, offset_token: 
             return None
         offset = base.start + value
         width = size if _is_int(size) and 1 <= size <= 1 << 16 else 1
+        if offset + width > MAX_ADDRESS + 1:  # e.g. a negative offset in two's complement
+            return None
         label = field_label(layout, offset, width) or f"+{format_address(offset)}"
         return TypeField(clean_text(type_name, MAX_NAME_TEXT), clean_text(label, MAX_NAME_TEXT), offset, width, _qualified(parts[:split]))
     return None
@@ -1129,6 +1198,8 @@ def cursor_type_fields(
                 info = FieldInfo(from_names.member, offset, offset + max(1, from_names.width))
         elif offset == value:
             width = size if _is_int(size) and 1 <= size <= 1 << 16 else 1
+            if not _is_int(offset) or not 0 <= offset <= MAX_ADDRESS + 1 - width:
+                continue
             label = field_label(layout, offset, width) or f"+{format_address(offset)}"
             info = FieldInfo(clean_text(label, MAX_NAME_TEXT), offset, offset + width)
         candidate = _type_field(type_name, info, key) if info is not None else None
@@ -1148,13 +1219,17 @@ def _type_field_refs(bv: Any, type_name: Any, offset: int, limit: int) -> Iterat
         return _references(lambda: bv.get_code_refs_for_type_field(type_name, offset))
 
 
-def _classify_field_site(func: Any, arch: Any, addr: int, offset: int) -> tuple[list[SiteAccess], bool]:
+def _classify_field_site(
+    func: Any, arch: Any, addr: int, offset: int, type_name: str | None = None
+) -> tuple[list[SiteAccess], bool]:
     search = _SiteSearch()
     llils = _llils_at(func, addr, arch) if func is not None else []
     for roots, level in ((_hlil_roots(llils), "HLIL"), (_mlil_roots(llils), "MLIL")):
         for root in roots:
             tree = build_tree(root, describe_il, TREE_LIMITS)
-            result = find_field_accesses(tree, offset, site=addr, strict_site=True, limits=TREE_LIMITS)
+            result = find_field_accesses(
+                tree, offset, site=addr, strict_site=True, limits=TREE_LIMITS, type_name=type_name
+            )
             search.pruned = search.pruned or result.truncated
             if not result.references:
                 continue
@@ -1196,6 +1271,7 @@ def collect_type_field_xrefs(
     collector = _Collector(out, max_refs, progress, cancelled)
     member_label = clean_text(member, MAX_NAME_TEXT)
     query = type_name if type_key is None else type_key
+    searched_type = clean_text(_safe(lambda: str(query), "") or "", 256) or None
     for ref in collector.references(lambda: _type_field_refs(bv, query, offset, collector.raw_limit)):
         addr = _safe(lambda: ref.address)
         if not _is_address(addr):
@@ -1214,7 +1290,7 @@ def collect_type_field_xrefs(
         size = _safe(lambda: ref.size)
         size = size if _is_int(size) and 1 <= size <= 1 << 16 else None
         try:
-            accesses, pruned = _classify_field_site(func, arch, addr, offset)
+            accesses, pruned = _classify_field_site(func, arch, addr, offset, searched_type)
         except Exception:
             out.errors += 1
             accesses, pruned = [], False
@@ -1249,12 +1325,15 @@ def _candidate_names(func: Any) -> set[str]:
     return names
 
 
-def resolve_function_filter(bv: Any, spec: FunctionFilter) -> tuple[set[int], list[str]]:
+def resolve_function_filter(
+    bv: Any, spec: FunctionFilter, cancelled: Cancelled | None = None
+) -> tuple[set[int], list[str]]:
     """Start addresses of the functions named by ``spec`` and the items that matched nothing.
 
     An address selects every function containing it.  A name is looked up with
     ``get_functions_by_name`` and then compared with each function's name and
-    symbol names.
+    symbol names.  ``cancelled`` is polled every :data:`CANCEL_POLL` functions of
+    that comparison; when it says so, :class:`ListingCancelled` is raised.
     """
     starts: set[int] = set()
     unresolved: list[str] = []
@@ -1280,7 +1359,7 @@ def resolve_function_filter(bv: Any, spec: FunctionFilter) -> tuple[set[int], li
         wanted = set(missing)
         matched: dict[str, set[int]] = {}
         for count, func in enumerate(_safe(lambda: list(bv.functions), []) or []):
-            if count >= MAX_FUNCTION_SCAN:
+            if count >= MAX_FUNCTION_SCAN or _stop_listing(count + 1, cancelled):
                 break
             start = _function_start(func)
             if start == NO_FUNCTION:
@@ -1640,13 +1719,13 @@ def _is_enumeration(typ: Any) -> bool:
     return _safe(lambda: type_class == bn.TypeClass.EnumerationTypeClass, False) is True
 
 
-def list_enums(bv: Any, limit: int = MAX_ENUMS) -> list[EnumInfo]:
-    """The first ``limit`` enumeration types defined in ``bv``, sorted by name."""
+def list_enums(bv: Any, limit: int = MAX_ENUMS, cancelled: Cancelled | None = None) -> list[EnumInfo]:
+    """The first ``limit`` enumeration types defined in ``bv``, sorted by name (``cancelled``: see :func:`list_structures`)."""
     types = _safe(lambda: bv.types)
     items = _safe(lambda: list(types.items()), []) if types is not None else []
     result: list[EnumInfo] = []
     for count, item in enumerate(items or []):
-        if count >= MAX_TYPE_SCAN:
+        if count >= MAX_TYPE_SCAN or _stop_listing(count + 1, cancelled):
             break
         if not isinstance(item, tuple) or len(item) != 2:
             continue
@@ -1726,6 +1805,24 @@ class EnumCollection:
         return True
 
 
+class _CancelPoll:
+    """Decides when a scan step polls ``cancelled`` (see :data:`ENUM_CANCEL_SECONDS`)."""
+
+    def __init__(self, cancelled: Cancelled | None) -> None:
+        self.cancelled = cancelled
+        self.last = time.monotonic()
+
+    def stop(self, count: int) -> bool:
+        """Whether the scan stops after step ``count`` (1-based) because it was cancelled."""
+        if self.cancelled is None:
+            return False
+        if count % 4096:
+            if count % ENUM_CANCEL_POLL or time.monotonic() - self.last < ENUM_CANCEL_SECONDS:
+                return False
+        self.last = time.monotonic()
+        return bool(_safe(self.cancelled, False))
+
+
 def collect_enum_constants(
     bv: Any,
     matcher: EnumMatcher,
@@ -1751,6 +1848,7 @@ def collect_enum_constants(
     """
     out = EnumCollection()
     seen: set[tuple[int, int, str]] = set()
+    poll = _CancelPoll(cancelled)
     for func in _safe(lambda: list(bv.functions), []) or []:
         if cancelled is not None and _safe(cancelled, False):
             out.cancelled = True
@@ -1775,12 +1873,11 @@ def collect_enum_constants(
                 out.truncated = True
                 break
             out.instructions += 1
-            if out.instructions % 4096 == 0:
-                if progress is not None:
-                    _safe(lambda: progress(f"Xref Inspector: {out.instructions} instructions scanned"))
-                if cancelled is not None and _safe(cancelled, False):
-                    out.cancelled = True
-                    break
+            if out.instructions % 4096 == 0 and progress is not None:
+                _safe(lambda: progress(f"Xref Inspector: {out.instructions} instructions scanned"))
+            if poll.stop(out.instructions):
+                out.cancelled = True
+                break
             try:
                 _collect_instruction(bv, func, start, item, matcher, out, seen)
             except Exception:
@@ -1871,6 +1968,7 @@ def _collect_il(
             if start not in out.names:
                 out.names[start] = function_name(func)
 
+    poll = _CancelPoll(cancelled)
     mlil = _safe(lambda: func.mlil_if_available)
     if mlil is not None:
         try:
@@ -1879,7 +1977,7 @@ def _collect_il(
                     out.truncated = True
                     return
                 out.il_instructions += 1
-                if out.il_instructions % 4096 == 0 and cancelled is not None and _safe(cancelled, False):
+                if poll.stop(out.il_instructions):
                     out.cancelled = True
                     return
                 fallback = _safe(lambda: instruction.address)

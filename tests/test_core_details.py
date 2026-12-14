@@ -218,7 +218,7 @@ def test_enum_json_round_trip():
         data_addresses={0x405000},
         complete=False,
         notes=("Scanned 3 instructions.",),
-        generator=("Xref Inspector", "1.1.2"),
+        generator=("Xref Inspector", "1.1.3"),
     )
     document = loads_enum_json(text)
     assert document == EnumExport(
@@ -231,7 +231,7 @@ def test_enum_json_round_trip():
         1,
         False,
         ("Scanned 3 instructions.",),
-        ("Xref Inspector", "1.1.2"),
+        ("Xref Inspector", "1.1.3"),
     )
     raw = json.loads(text)
     assert raw["matches"][2] == {
@@ -576,3 +576,17 @@ def test_enum_report_forms_data_and_all_members():
     assert form_label("") == "value" and form_label("unknown") == "value"
     one = EnumReport(enum_name="E", member="M", value=1, matches=(EnumMatch(1, 1, "M"),))
     assert "1 use." in render_enum_markdown(one).splitlines() and "1 use." in render_enum_text(one).splitlines()
+
+
+def test_loads_enum_csv_rejects_a_huge_line_before_building_it():
+    import tracemalloc
+
+    text = ENUM_HEADER + "," * 4_000_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(LimitExceeded, match="line"):
+            loads_enum_csv(text)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024

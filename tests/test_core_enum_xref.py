@@ -681,3 +681,34 @@ def test_fuzz_resolve_member_values():
         result = resolve_member_values(entries, width)
         assert all(isinstance(name, str) and is_clean_text(name) and name for name in result)
         assert all(0 <= value < (1 << (8 * width)) for value in result.values())
+
+
+def test_flag_decomposition_matches_a_plain_subset_search():
+    # The per-bit candidate index must pick exactly the candidates a plain test would.
+    rng = random.Random(296)
+    members = {f"B{bit}": 1 << bit for bit in range(0, 16, 2)}
+    members.update({f"M{index}": rng.getrandbits(16) & rng.getrandbits(16) for index in range(300)})
+    matcher = EnumMatcher(None, members, flags=True, width=2)
+    for _ in range(400):
+        constant = rng.getrandbits(16)
+        plain = [index for index, (_, value) in enumerate(matcher._candidates) if value & ~constant == 0]
+        assert matcher._within(constant) == plain
+    assert matcher._within(0) == []
+    assert EnumMatcher(None, {"Z": 0}, flags=True, width=1)._within(0xFF) == []
+
+
+def test_scan_enum_constants_can_be_cancelled():
+    from xref_inspector.core.enum_xref import CANCEL_POLL
+
+    constants = [(0x1000 + index, 1) for index in range(CANCEL_POLL * 3)]
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) >= 2
+
+    scan = scan_enum_constants(1, {"A": 1}, constants, cancelled=cancel_on_second_poll)
+    assert scan.cancelled and not scan.truncated and len(polls) == 2
+    assert len(scan.matches) == CANCEL_POLL * 2 - 1
+    finished = scan_enum_constants(1, {"A": 1}, constants, cancelled=lambda: False)
+    assert not finished.cancelled and len(finished.matches) == len(constants)

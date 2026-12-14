@@ -484,3 +484,28 @@ def test_fuzz_transparent_prefixes_do_not_change_the_result():
         decider = rng.choice(deciders)
         prefix = [rng.choice(transparent) for _ in range(rng.randrange(0, 6))]
         assert c.classify_path(prefix + [decider]) is c.classify_xref(*decider)
+
+
+@pytest.mark.parametrize(
+    ("name", "pointer", "kind"),
+    [
+        ("_mm_mask_loadu_epi8", 2, AccessKind.READ),  # (src, k, mem)
+        ("_mm512_mask_load_ps", 2, AccessKind.READ),
+        ("_mm512_maskz_load_ps", 1, AccessKind.READ),  # (k, mem)
+        ("_mm256_maskz_loadu_epi32", 1, AccessKind.READ),
+        ("_mm_loadh_pi", 1, AccessKind.READ),  # (a, mem)
+        ("_mm_loadl_pd", 1, AccessKind.READ),
+        ("_mm_maskmoveu_si128", 2, AccessKind.WRITE),  # (a, mask, mem)
+        ("_m_maskmovq", 2, AccessKind.WRITE),
+        # unchanged: the pointer comes first
+        ("_mm_loadu_si128", 0, AccessKind.READ),
+        ("_mm_loadl_epi64", 0, AccessKind.READ),
+        ("_mm_maskload_ps", 0, AccessKind.READ),
+        ("_mm512_mask_storeu_epi8", 0, AccessKind.WRITE),
+        ("_mm_maskstore_ps", 0, AccessKind.WRITE),
+    ],
+)
+def test_x86_vector_intrinsics_use_the_intel_pointer_position(name, pointer, kind):
+    assert c.classify_intrinsic(name, pointer) == (kind,)
+    other = 0 if pointer else 1
+    assert c.classify_intrinsic(name, other) == (AccessKind.ADDR_TAKEN,)

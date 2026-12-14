@@ -5,7 +5,7 @@ JSON (``"format": "xref-inspector"``, ``"version": 2``)::
     {
       "format": "xref-inspector",
       "version": 2,
-      "generator": {"name": "Xref Inspector", "version": "1.1.2"},
+      "generator": {"name": "Xref Inspector", "version": "1.1.3"},
       "binary": {"file": "sample.exe", "sha256": "9f86...", "view_type": "PE",
                  "arch": "x86_64", "platform": "windows-x86_64"},
       "target": {"kind": "address", "start": "0x404000", "length": 8, "name": "data_404000"},
@@ -86,7 +86,7 @@ from .models import (
     format_address,
     is_clean_text,
 )
-from .strictjson import decode_text, load_json
+from .strictjson import check_line_lengths, decode_text, load_json
 
 __all__ = (
     "CSV_HEADER",
@@ -118,6 +118,11 @@ SUPPORTED_VERSIONS = (1, 2)
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_RESULTS = 500_000
 """Rows per file: enough for 100000 reference sites with every access kind."""
+CSV_LINE_WINDOW = 64 * 1024
+"""Line length (characters) that the CSV readers accept for certain; written rows are far shorter.
+
+Cleaned cells never contain CR or LF, so a row is one line, and a much longer
+line is rejected before ``csv`` builds it (:func:`~.strictjson.check_line_lengths`)."""
 CSV_HEADER_V1 = ("address", "function", "function_name", "access", "expression")
 CSV_HEADER = ("address", "function", "function_name", "access", "offset", "size", "field", "il_level", "expression")
 TARGET_KINDS = ("address", "type-field")
@@ -789,6 +794,7 @@ def loads_csv(data: str | bytes) -> ExportDocument:
     text = decode_text(data, MAX_INPUT_BYTES)
     if "\x00" in text:
         raise ParseError("the CSV text contains a NUL character")
+    check_line_lengths(text, CSV_LINE_WINDOW)
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     results = []
     names: dict[int, str] = {}

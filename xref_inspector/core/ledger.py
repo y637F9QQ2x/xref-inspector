@@ -181,7 +181,9 @@ class HighlightLedger:
         A record of a newer format version raises :class:`NewerVersionError` (a
         :class:`ParseError`), so that callers can keep it instead of replacing it.
         """
-        document = load_json(data, max_bytes=_MAX_BYTES, max_depth=4, max_tokens=MAX_LEDGER_ENTRIES * 4 + 16)
+        # A v2 entry costs six structural tokens ("[", three ",", "]" and the
+        # separating ","); a v1 entry costs five. Size the cap for the larger.
+        document = load_json(data, max_bytes=_MAX_BYTES, max_depth=4, max_tokens=MAX_LEDGER_ENTRIES * 6 + 32)
         if not isinstance(document, dict) or set(document) != {"format", "version", "entries"}:
             raise ParseError("not a highlight ledger")
         if document["format"] != LEDGER_FORMAT:

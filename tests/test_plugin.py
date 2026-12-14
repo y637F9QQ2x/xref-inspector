@@ -528,9 +528,9 @@ def test_function_list_of_the_filter_is_resolved_in_a_background_task(program, m
     calls = []
     original = plugin.adapter.resolve_function_filter
 
-    def recording(bv, spec):
+    def recording(bv, spec, *rest):
         calls.append(_running_texts())
-        return original(bv, spec)
+        return original(bv, spec, *rest)
 
     monkeypatch.setattr(plugin.adapter, "resolve_function_filter", recording)
     bn.queue_answers("get_form_input", _form(functions="helper"))
@@ -1666,3 +1666,67 @@ def test_enum_lookups_run_in_a_background_task(enum_functions, monkeypatch):
     assert _started_texts() == [plugin.ENUM_LISTING_TEXT]
     assert bn.BackgroundTaskThread.started[0].progress_history[1] == "Xref Inspector: uses of FLAG_A"
     assert "Functions: helper" in _last_report()["contents"]
+
+
+def test_atomic_write_gives_exports_the_usual_permissions(tmp_path, monkeypatch):
+    # Regression: mkstemp's 0600 mode leaked into every export on Linux and macOS.
+    import stat as stat_module
+
+    modes = []
+    real_chmod = os.chmod
+    monkeypatch.setattr(plugin.os, "name", "posix")
+    monkeypatch.setattr(plugin.os, "chmod", lambda path, mode: (modes.append(mode), real_chmod(path, mode))[1])
+    monkeypatch.setattr(plugin, "_current_umask", lambda: 0o022)
+    fresh = tmp_path / "fresh.json"
+    plugin._write_atomic(str(fresh), "new")
+    assert fresh.read_text() == "new" and modes == [0o644]
+    existing = tmp_path / "existing.json"
+    existing.write_text("old")
+    monkeypatch.setattr(plugin.os, "stat", lambda path: os.stat_result((stat_module.S_IFREG | 0o640,) + (0,) * 9))
+    plugin._write_atomic(str(existing), "new")
+    assert existing.read_text() == "new" and modes == [0o644, 0o640]
+    assert sorted(os.listdir(tmp_path)) == ["existing.json", "fresh.json"]  # no temporary file left
+
+
+def test_export_mode_on_windows_and_the_real_umask(monkeypatch):
+    monkeypatch.setattr(plugin.os, "name", "nt")
+    assert plugin._export_mode("anything") is None
+    mask = plugin._current_umask()
+    assert 0 <= mask <= 0o777 and plugin._current_umask() == mask  # read without changing it
+
+
+def test_reading_the_umask_never_loosens_it_meanwhile(monkeypatch):
+    # Another thread creating a file while the umask is being read must not get looser permissions.
+    current = [0o027]
+    calls = []
+
+    def fake_umask(mask):
+        calls.append(mask)
+        previous, current[0] = current[0], mask
+        return previous
+
+    monkeypatch.setattr(plugin.os, "umask", fake_umask)
+    assert plugin._current_umask() == 0o027
+    assert calls == [0o077, 0o027] and current[0] == 0o027
+
+
+def test_an_export_survives_a_file_system_that_refuses_chmod(tmp_path, monkeypatch):
+    # Regression: a refused permission change (sshfs, some FUSE or SMB mounts) aborted the export.
+    monkeypatch.setattr(plugin.os, "name", "posix")
+    monkeypatch.setattr(plugin, "_current_umask", lambda: 0o022)
+    monkeypatch.setattr(plugin.os, "chmod", lambda path, mode: (_ for _ in ()).throw(PermissionError("not supported")))
+    target = tmp_path / "out.json"
+    plugin._write_atomic(str(target), "data")
+    assert target.read_text() == "data"
+    assert os.listdir(tmp_path) == ["out.json"]  # no temporary file left
+    assert bn.find_logs("warn", "could not set the permissions")
+
+
+def test_cancelled_listings_ask_nothing(enum_program, monkeypatch):
+    monkeypatch.setattr(plugin.adapter, "CANCEL_POLL", 1)
+    bn.BackgroundTaskThread.cancel_immediately = True
+    plugin.show_type_field_references(enum_program)
+    plugin.export_enum_member_uses(enum_program)
+    assert not bn.message_boxes and not bn.reports
+    assert plugin._function_list(enum_program, "no_such_function", lambda: True) is None
+    assert not bn.message_boxes

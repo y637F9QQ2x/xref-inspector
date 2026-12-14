@@ -642,11 +642,14 @@ def classify_tree(
 _HLIL_FIELD_OPS = frozenset(op for op in FIELD_ACCESS_OPS if op.startswith("HLIL_"))
 
 
-def _effective_offset(node: ILNode, limits: TreeLimits) -> int | None:
+def _effective_access(node: ILNode, limits: TreeLimits) -> tuple[int, str] | None:
     """Offset of an HLIL field access from the start of the outermost structure it is in.
 
     ``a->inner.x`` is ``STRUCT_FIELD(DEREF_FIELD(a, inner), x)``: the outer
-    expression accesses offset ``inner + x`` of ``*a``.
+    expression accesses offset ``inner + x`` of ``*a``.  Returns ``(offset,
+    label)`` with the label of the outermost access: the label of a field access
+    names the structure type it accesses (empty when unknown), so this is the
+    type that the offset is in.
     """
     total = node.int_value("offset")
     if total is None:
@@ -663,7 +666,7 @@ def _effective_offset(node: ILNode, limits: TreeLimits) -> int | None:
             break
         total += inner
         current = source
-    return total
+    return total, current.label
 
 
 def find_field_accesses(
@@ -673,6 +676,7 @@ def find_field_accesses(
     site: int | None = None,
     strict_site: bool = False,
     limits: TreeLimits = DEFAULT_LIMITS,
+    type_name: str | None = None,
 ) -> SearchResult:
     """Find the structure member accesses in ``root`` at ``offset``.
 
@@ -683,14 +687,22 @@ def find_field_accesses(
     access as ``leaf_op`` and ``value == offset``; its kinds come from its context
     (:func:`~xref_inspector.core.classifier.classify_reference`).  ``site`` and
     ``strict_site`` work as for :func:`find_references`.
+
+    ``type_name`` is the structure type searched for.  A field access's ``label``
+    names the type it accesses (empty when unknown).  When some access at
+    ``offset`` is labelled ``type_name``, the accesses labelled with another type
+    are dropped (``a->timeout = b->count`` with both members at the same offset
+    is only a write of ``A.timeout``); otherwise every access is kept.
     """
     _check_common(root, limits, strict_site)
     if not _is_int(offset) or not 0 <= offset <= MAX_ADDRESS:
         raise ValueError("offset must be a non-negative 64-bit integer")
     if site is not None and not _is_int(site):
         raise TypeError("site must be an int or None")
+    if type_name is not None and not isinstance(type_name, str):
+        raise TypeError("type_name must be a str or None")
     walk = _Walk(root, limits)
-    references: list[Reference] = []
+    matches: list[tuple[Reference, frozenset[str]]] = []
     full = False
     while True:
         step = walk.next()
@@ -698,12 +710,22 @@ def find_field_accesses(
             break
         index, node, depth = step
         op = normalize_op(node.op)
-        if op in FIELD_ACCESS_OPS and offset in (node.int_value("offset"), _effective_offset(node, limits)):
-            if len(references) >= limits.max_references:
-                full = True
-                break
-            references.append(walk.make_reference(index, offset, op, TIER_CONSTANT))
+        if op in FIELD_ACCESS_OPS:
+            types = set()
+            if node.int_value("offset") == offset:
+                types.add(node.label)
+            effective = _effective_access(node, limits)
+            if effective is not None and effective[0] == offset:
+                types.add(effective[1])
+            if types:
+                if len(matches) >= limits.max_references:
+                    full = True
+                    break
+                matches.append((walk.make_reference(index, offset, op, TIER_CONSTANT), frozenset(types)))
         walk.descend(index, node, depth)
+    if type_name and any(type_name in types for _, types in matches):
+        matches = [(reference, types) for reference, types in matches if type_name in types or "" in types]
+    references = [reference for reference, _ in matches]
     found = references if site is None else _filter_site(references, site, strict_site)
     return SearchResult(tuple(found), walk.truncated or full)
 
