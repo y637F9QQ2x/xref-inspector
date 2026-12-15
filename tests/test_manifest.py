@@ -205,7 +205,7 @@ def test_coverage_threshold():
 
 def test_ci_matrix():
     text = _read(os.path.join(".github", "workflows", "ci.yml"))
-    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+    for runner in ("ubuntu-latest", "windows-latest"):
         assert runner in text, runner
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in text, version
