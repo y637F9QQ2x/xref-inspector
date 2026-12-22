@@ -431,6 +431,11 @@ def _collection_notes(collection: adapter.Collection, options: Options) -> list[
         notes.append(f"The search stopped after {collection.max_refs or options.max_refs} reference sites ({_setting_ref(KEY_MAX_REFS)}).")
     if collection.cancelled:
         notes.append("The search was cancelled; the results are incomplete.")
+    if collection.data_skipped:
+        notes.append(
+            "Data references were not searched because the search stopped early; "
+            "pointers to the target in data may exist."
+        )
     if collection.unresolved:
         note = (
             f"UNKNOWN rows include {plural(collection.unresolved, 'code reference')} whose IL had nothing that "
@@ -454,6 +459,18 @@ def _collection_notes(collection: adapter.Collection, options: Options) -> list[
     if not collection.include_data and not collection.target.is_type_field:
         notes.append(f"Data references are not included ({_setting_ref(KEY_INCLUDE_DATA)}).")
     return notes
+
+
+def _warn_incomplete(collection: adapter.Collection, options: Options) -> None:
+    """Log at warn level what a stopped search left out (once per search)."""
+    name = collection.target.name
+    if collection.truncated:
+        adapter.log_warn(
+            f"the search for references to {name} stopped after {collection.max_refs or options.max_refs} reference "
+            f"sites ({KEY_MAX_REFS}); there may be more"
+        )
+    if collection.data_skipped:
+        adapter.log_warn(f"data references to {name} were not searched because the search stopped early")
 
 
 def _sorted(collection: adapter.Collection, results: list, options: Options) -> list:
@@ -483,6 +500,7 @@ def _present(
         filters=tuple(line for line in xfilter.describe() if not line.startswith(("Access kinds shown:", "Functions:"))),
         code_sites=collection.code_sites,
         data_sites=collection.data_sites,
+        incomplete=collection.truncated or collection.cancelled,
     )
     title = f"{TITLE}: {collection.target.name}"
     _show_report(bv, title, render_xref_markdown(report), render_xref_text(report))
@@ -657,6 +675,8 @@ def _export(
     fmt: str,
     path: str,
     extra_notes: tuple[str, ...],
+    progress: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     target = collection.target
     if collection.cancelled and not _confirm(
@@ -668,7 +688,7 @@ def _export(
     filtered = xfilter.active
     results = _sorted(collection, xfilter.apply(collection.results) if filtered else collection.results, options)
     search = adapter.search_info(collection, tuple(xfilter.describe()))
-    binary = adapter.binary_info(bv)
+    binary, hash_stopped = adapter.describe_binary(bv, progress=progress, cancelled=cancelled)
     written = [path]
     if fmt == "json":
         _write_atomic(path, dumps_json(results, target=target, names=collection.names, search=search, binary=binary, generator=GENERATOR))
@@ -687,6 +707,8 @@ def _export(
         parts.append(f"Only the first {MAX_RESULTS} rows were written; the file says so.")
     if not search.complete or len(results) > MAX_RESULTS:
         parts.append("The file is marked incomplete.")
+    if hash_stopped:
+        parts.append("Hashing the file was cancelled, so its SHA-256 (binary.sha256) is empty.")
     parts += list(extra_notes) + _collection_notes(collection, options)
     _message(" ".join(parts))
 
@@ -735,6 +757,7 @@ def _run(
 
     def work(task: _Task) -> None:
         collection = collect(task)
+        _warn_incomplete(collection, options)
         if output == "report":
             _present(bv, collection, options, chosen, notes, empty_hint)
         elif output == "highlight":
@@ -745,7 +768,7 @@ def _run(
                 return
             _clear(bv, {(result.func_addr, result.addr) for result in collection.results if result.in_function}, collection.target)
         else:
-            _export(bv, collection, options, chosen, output, path, notes)
+            _export(bv, collection, options, chosen, output, path, notes, task.report, task.is_cancelled)
 
     verb = {
         "report": "references to",
@@ -1179,10 +1202,33 @@ def export_references_range(bv: Any, start: int, length: int) -> None:
         _run(bv, target, options, fmt, path=path)
 
 
+def _ask_large_choice(prompt: str, labels: list[str]) -> int | None:
+    """Choose from a long list in Binary Ninja's filterable list (``None``: unavailable, cancelled or invalid)."""
+    try:
+        index = bn.get_large_choice_input(prompt, TITLE, [_choice_label(label) for label in labels])
+    except Exception:  # NotImplementedError without an interaction handler
+        return None
+    if index is None or isinstance(index, bool):
+        return None
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None
+    return index if 0 <= index < len(labels) else None
+
+
 def _pick_by_name(prompt: str, names: list[str]) -> int | None:
-    """Choose one of ``names``; long lists are searched by typing (exact, then case-insensitive, then part of a name)."""
+    """Choose one of ``names``.
+
+    Lists longer than :data:`MAX_CHOICES` are shown in the filterable large
+    list; when that is unavailable (or gives no answer) the name is typed and
+    searched (exact, then case-insensitive, then part of a name).
+    """
     if len(names) <= MAX_CHOICES:
         return _ask_choice(prompt, names)
+    picked = _ask_large_choice(prompt, names)
+    if picked is not None:
+        return picked
     typed = _ask_text(f"{prompt} (type the name or part of it)")
     if typed is None:
         return None
@@ -1314,6 +1360,7 @@ def _enum_search(
         functions=functions,
         progress=task.report,
         cancelled=task.is_cancelled,
+        progress_detail=True,
     )
     scan = scan_enum_constants(
         choice.value,
@@ -1344,12 +1391,28 @@ def _enum_search(
             notes.append("Data variables were not read (the filter leaves uses in data out).")
     if choice.value is None:
         notes.append("All members: constants equal to a member (other than 0) or, for flags, an OR of members.")
+    if choice.value in (0, 1):
+        notes.append(
+            f"The searched value is {choice.value}, which many unrelated constants also have (counters, booleans, "
+            "NULL, return codes), so many of these uses may be coincidental. Limit the search to some functions "
+            "with Find Enum Member Uses (Filter)..., or look for the uses marked 'shown as this enum'."
+        )
     if collection.truncated:
         notes.append(f"The search stopped after {options.max_instructions} instructions ({_setting_ref(KEY_MAX_INSTRUCTIONS)}).")
+        where = f" ({collection.stopped_in})" if collection.stopped_in else ""
+        notes.append(
+            f"It stopped in function {collection.stopped_at} of {collection.function_total}{where}; "
+            "the functions after it were not read."
+        )
+        adapter.log_warn(
+            f"the search for uses of {_enum_subject(choice)} stopped after {options.max_instructions} instructions "
+            f"({KEY_MAX_INSTRUCTIONS}), in function {collection.stopped_at} of {collection.function_total}"
+        )
     if collection.cancelled or scan.cancelled:
         notes.append("The search was cancelled; the results are incomplete.")
     if scan.truncated:
         notes.append(f"The list stops at {plural(scan.max_results, 'match', 'matches')}; there may be more.")
+        adapter.log_warn(f"the uses of {_enum_subject(choice)} were cut at {scan.max_results} matches; there may be more")
     if info.dropped:
         notes.append(f"At least {plural(info.dropped, 'member')} of {info.name} not searched (could not be read or used).")
     if collection.token_truncated:
@@ -1391,6 +1454,7 @@ def _enum_report(bv: Any, task: _Task, choice: _EnumChoice, options: Options, ef
         data_addresses=frozenset(collection.data_addresses),
         filters=tuple(efilter.describe()) if efilter is not None and filtered else (),
         found=len(scan.matches) if filtered else None,
+        incomplete=collection.truncated or collection.cancelled or scan.cancelled or scan.truncated,
     )
     title = f"{TITLE}: {_enum_subject(choice)}"
     _show_report(bv, title, render_enum_markdown(report), render_enum_text(report))

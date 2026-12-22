@@ -641,3 +641,134 @@ def test_type_and_function_listings_can_be_cancelled(field_view, monkeypatch):
     assert adapter.list_enums(field_view, cancelled=lambda: False) == adapter.list_enums(field_view)
     spec = parse_function_filter("no_such_function")
     assert adapter.resolve_function_filter(field_view, spec, cancelled=lambda: False) == (set(), ["no_such_function"])
+
+
+# ------------------------------------------------- progress and cancellation
+
+
+def test_file_hash_reports_progress_and_stops_when_cancelled(tmp_path, monkeypatch):
+    path = tmp_path / "image.bin"
+    data = bytes(range(256)) * 40  # 10240 bytes
+    path.write_bytes(data)
+    monkeypatch.setattr(adapter, "HASH_CHUNK", 1024)
+    monkeypatch.setattr(adapter, "HASH_PROGRESS_CHUNKS", 4)
+    progress = []
+    assert adapter._file_sha256(str(path), progress.append) == hashlib.sha256(data).hexdigest()
+    assert len(progress) == 2 and all(text.startswith("Xref Inspector: hashing image.bin (") for text in progress)
+    assert progress[0].endswith("MiB of 1 MiB)")
+    calls = []
+
+    def cancel_on_third_poll():
+        calls.append(1)
+        return len(calls) >= 3
+
+    assert adapter._file_sha256(str(path), progress.append, cancel_on_third_poll) is None
+    assert len(calls) == 3
+    assert adapter._file_sha256(str(path), None, lambda: False) == hashlib.sha256(data).hexdigest()
+
+
+def test_describe_binary_tells_when_hashing_was_cancelled(view, tmp_path):
+    path = tmp_path / "sample.exe"
+    path.write_bytes(b"MZ" + bytes(100))
+    view.file.original_filename = str(path)
+    info, stopped = adapter.describe_binary(view, cancelled=lambda: True)
+    assert stopped and info.sha256 == "" and info.file == "sample.exe"
+    assert bn.find_logs("warn", "hashing was cancelled")
+    info, stopped = adapter.describe_binary(view, cancelled=lambda: False)
+    assert not stopped and info.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert adapter.describe_binary(view, hash_file=False, cancelled=lambda: True) == (adapter.binary_info(view, hash_file=False), False)
+
+
+def _switch_function(view, cases=40):
+    main = view.add_function(0x401000, "main")
+    items = [bn.il("HLIL_CASE", ("values", [bn.const(4, level="HLIL", address=0x401020 + index)]), ("body", bn.il("HLIL_NOP"))) for index in range(cases)]
+    switch = bn.il("HLIL_SWITCH", ("condition", bn.var("x", level="HLIL")), ("default", bn.il("HLIL_NOP")), ("cases", items), address=0x401020)
+    main.hlil.root = bn.il("HLIL_BLOCK", ("body", [switch]), address=0x401000)
+    return main
+
+
+def test_switch_case_walk_stops_when_cancelled(view, monkeypatch):
+    _switch_function(view)
+    monkeypatch.setattr(adapter, "CASE_WALK_POLL", 8)
+    matcher = EnumMatcher(4, FLAGS, width=4)
+    complete = adapter.collect_enum_constants(view, matcher, max_instructions=100, use_il=True, cancelled=lambda: False)
+    assert len(complete.constants) == 40 and not complete.cancelled
+    polls = []
+
+    def cancel_inside_the_walk():
+        polls.append(1)
+        return len(polls) >= 4  # the function loop and the HLIL step poll first, then the walk
+
+    walked = []
+    original = adapter._describe_cases
+    monkeypatch.setattr(adapter, "_describe_cases", lambda obj: walked.append(obj) or original(obj))
+    stopped = adapter.collect_enum_constants(view, matcher, max_instructions=100, use_il=True, cancelled=cancel_inside_the_walk)
+    assert stopped.cancelled and stopped.constants == []
+    assert len(walked) < 40  # the walk ended early instead of describing every case
+    walked.clear()
+    before = adapter.collect_enum_constants(view, matcher, max_instructions=100, use_il=True, cancelled=lambda: True)
+    assert before.cancelled and walked == []
+
+
+def test_case_walk_without_cancel_callback_describes_everything():
+    walk = adapter._CaseWalk(None)
+    assert walk.describe(bn.il("HLIL_NOP")) is not None and not walk.stopped
+
+
+def test_case_walk_poll_before_hlil_step(view, monkeypatch):
+    _switch_function(view, cases=2)
+    answers = iter([False, True])  # the function loop says go on, the HLIL step sees the cancel
+
+    stopped = adapter.collect_enum_constants(
+        view, EnumMatcher(4, FLAGS, width=4), max_instructions=100, use_il=True, cancelled=lambda: next(answers, True)
+    )
+    assert stopped.cancelled and stopped.constants == []
+
+
+def test_enum_collection_counts_functions_and_names_where_the_limit_stopped(view):
+    first = view.add_function(0x401000, "first")
+    second = view.add_function(0x402000, "second")
+    view.add_function(0x403000, "third")
+    for func, base in ((first, 0x401000), (second, 0x402000)):
+        for index in range(3):
+            func.set_tokens(base + index * 4, [bn.token("IntegerToken", "1", 1, 1)])
+    matcher = EnumMatcher(1, FLAGS)
+    capped = adapter.collect_enum_constants(view, matcher, max_instructions=4)
+    assert capped.truncated and capped.function_total == 3
+    assert (capped.stopped_at, capped.stopped_in) == (2, "second")
+    chosen = adapter.collect_enum_constants(view, matcher, max_instructions=100, functions=frozenset({0x402000, 0x403000}))
+    assert chosen.function_total == 2 and not chosen.truncated and chosen.stopped_at == 0
+    il_capped = adapter.collect_enum_constants(view, matcher, max_instructions=3, use_il=True)
+    assert il_capped.truncated and il_capped.stopped_at >= 1 and il_capped.stopped_in
+
+
+def test_enum_progress_detail_names_the_function_position(view):
+    main = view.add_function(0x401000, "main")
+    view.add_function(0x402000, "helper")
+    for index in range(4096):
+        main.set_tokens(0x410000 + index * 4, [bn.token("IntegerToken", "9", 9, 1)])
+    progress = []
+    adapter.collect_enum_constants(view, EnumMatcher(1, FLAGS), max_instructions=100_000, progress=progress.append, progress_detail=True)
+    assert progress == ["Xref Inspector: 4096 instructions scanned (function 1 of 2)"]
+    progress.clear()
+    adapter.collect_enum_constants(view, EnumMatcher(1, FLAGS), max_instructions=100_000, progress=progress.append)
+    assert progress == ["Xref Inspector: 4096 instructions scanned"]
+
+
+def test_data_references_skipped_after_an_early_stop_are_flagged(view):
+    view.define_data_var(0x404000, 8, "g")
+    main = view.add_function(0x401000, "main")
+    for address in (0x401010, 0x401020):
+        main.add_instruction(address, mlil=bn.il("MLIL_SET_VAR", ("dest", bn.Variable("rcx")), ("src", bn.const_ptr(0x404000, address=address)), address=address, text="rcx = &g"))
+        view.add_code_ref(0x404000, main, address)
+    view.define_data_var(0x405000, 8, "table")
+    view.add_data_ref(0x404000, 0x405000)
+    target = adapter.resolve_target(view, 0x404000)
+    full = adapter.collect_xrefs(view, target)
+    assert not full.data_skipped and full.data_sites == 1
+    cut = adapter.collect_xrefs(view, target, max_refs=1)
+    assert cut.truncated and cut.data_skipped and cut.data_sites == 0
+    off = adapter.collect_xrefs(view, target, max_refs=1, include_data=False)
+    assert off.truncated and not off.data_skipped
+    cancelled = adapter.collect_xrefs(view, target, cancelled=lambda: True)
+    assert cancelled.cancelled and cancelled.data_skipped

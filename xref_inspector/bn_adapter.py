@@ -803,6 +803,8 @@ class Collection:
     max_refs: int = 0
     archs: dict[tuple[int, int], Any] = field(default_factory=dict)
     """``(function, address) -> architecture`` of each code site (for highlights)."""
+    data_skipped: bool = False
+    """Data references were asked for but not searched: the code pass stopped early (limit or cancel)."""
 
 
 def search_info(collection: Collection, filter_lines: tuple[str, ...] = ()) -> SearchInfo:
@@ -983,7 +985,10 @@ def collect_xrefs(
                 )
             )
         collector.remember_function(func_addr, func)
-    if not include_data or out.truncated or out.cancelled:
+    if not include_data:
+        return out
+    if out.truncated or out.cancelled:
+        out.data_skipped = True
         return out
     for pointer in collector.references(lambda: _data_refs(bv, target, collector.raw_limit)):
         if not _is_address(pointer):
@@ -1672,33 +1677,70 @@ def save_ledger(bv: Any, ledger: HighlightLedger) -> None:
 # ------------------------------------------------------------------ provenance
 
 
-def _file_sha256(path: str) -> str:
+HASH_CHUNK = 1 << 20
+HASH_PROGRESS_CHUNKS = 16
+"""Hashing reports its progress every this many chunks (16 MiB)."""
+
+
+def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancelled | None = None) -> str | None:
+    """SHA-256 of the local file ``path`` (``""`` when it cannot or must not be read; ``None`` when ``cancelled`` stopped it).
+
+    ``progress`` receives ``"hashing <file> (N MiB of M MiB)"`` every
+    :data:`HASH_PROGRESS_CHUNKS` chunks; ``cancelled`` is polled before every chunk.
+    """
     if path.replace("\\", "/").startswith("//"):
         return ""  # UNC or device path: never reach the network
     try:
-        if not os.path.isfile(path) or os.path.getsize(path) > MAX_HASH_BYTES:
+        if not os.path.isfile(path):
             return ""
+        total = os.path.getsize(path)
+        if total > MAX_HASH_BYTES:
+            return ""
+        name = clean_text(path.replace("\\", "/").rsplit("/", 1)[-1], MAX_NAME_TEXT)
+        total_mib = (total + (1 << 20) - 1) >> 20
         digest = hashlib.sha256()
+        chunks = 0
         with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
+            while True:
+                if cancelled is not None and _safe(cancelled, False):
+                    return None
+                chunk = handle.read(HASH_CHUNK)
+                if not chunk:
+                    break
                 digest.update(chunk)
+                chunks += 1
+                if progress is not None and chunks % HASH_PROGRESS_CHUNKS == 0:
+                    done = (chunks * HASH_CHUNK) >> 20
+                    _safe(lambda: progress(f"Xref Inspector: hashing {name} ({done} MiB of {total_mib} MiB)"))
         return digest.hexdigest()
     except (OSError, ValueError):
         return ""
 
 
-def binary_info(bv: Any, *, hash_file: bool = True) -> BinaryInfo:
-    """Where the results come from: the file name (and SHA-256 of the file on disk), view type, architecture and platform."""
+def describe_binary(
+    bv: Any, *, hash_file: bool = True, progress: Progress | None = None, cancelled: Cancelled | None = None
+) -> tuple[BinaryInfo, bool]:
+    """:func:`binary_info`, and whether ``cancelled`` stopped the hashing (``sha256`` is then empty)."""
     path = _safe(lambda: bv.file.original_filename) or _safe(lambda: bv.file.filename) or ""
     path = path if isinstance(path, str) else ""
     platform = _safe(lambda: bv.platform)
-    return BinaryInfo(
+    digest = _file_sha256(path, progress, cancelled) if path and hash_file else ""
+    stopped = digest is None
+    if stopped:
+        log_warn("the SHA-256 of the file was not computed: hashing was cancelled; binary.sha256 is empty")
+    info = BinaryInfo(
         file=clean_text(path.replace("\\", "/").rsplit("/", 1)[-1], MAX_NAME_TEXT),
-        sha256=_file_sha256(path) if path and hash_file else "",
+        sha256=digest or "",
         view_type=clean_text(_safe(lambda: str(bv.view_type), ""), MAX_NAME_TEXT),
         arch=clean_text(_arch_name(_safe(lambda: bv.arch)), MAX_NAME_TEXT),
         platform=clean_text(_name_attribute(platform, ("name",)) if platform is not None else "", MAX_NAME_TEXT),
     )
+    return info, stopped
+
+
+def binary_info(bv: Any, *, hash_file: bool = True) -> BinaryInfo:
+    """Where the results come from: the file name (and SHA-256 of the file on disk), view type, architecture and platform."""
+    return describe_binary(bv, hash_file=hash_file)[0]
 
 
 # -------------------------------------------------------------------- enums
@@ -1806,6 +1848,12 @@ class EnumCollection:
     cancelled: bool = False
     token_truncated: int = 0
     """Instructions whose text had more tokens than are read; the constants past the cap were not searched."""
+    function_total: int = 0
+    """Functions the search was to read (all of them, or those ``functions`` selects)."""
+    stopped_in: str = ""
+    """Name of the function being read when the instruction limit stopped the search."""
+    stopped_at: int = 0
+    """Position (1-based, of ``function_total``) of that function."""
 
     def add(self, addr: int, value: int, form: str, seen: set[tuple[int, int, str]]) -> bool:
         key = (addr, value, form)
@@ -1845,6 +1893,7 @@ def collect_enum_constants(
     functions: frozenset[int] | None = None,
     progress: Progress | None = None,
     cancelled: Cancelled | None = None,
+    progress_detail: bool = False,
 ) -> EnumCollection:
     """Integer constants that ``matcher`` accepts, with their display overrides.
 
@@ -1855,18 +1904,26 @@ def collect_enum_constants(
     ``scan_data``, the members of data variables typed with the enumeration
     ``enum_name`` are read.  With ``functions`` (start addresses), only those
     functions are read.  At most ``max_instructions`` disassembly instructions
-    (and as many IL instructions) are read.
+    (and as many IL instructions) are read.  With ``progress_detail`` the
+    progress text also says which function of how many is being read.
     """
     out = EnumCollection()
     seen: set[tuple[int, int, str]] = set()
     poll = _CancelPoll(cancelled)
-    for func in _safe(lambda: list(bv.functions), []) or []:
+    all_functions = _safe(lambda: list(bv.functions), []) or []
+    if functions is None:
+        out.function_total = len(all_functions)
+    else:
+        out.function_total = sum(1 for func in all_functions if _function_start(func) in functions)
+    position = 0
+    for func in all_functions:
         if cancelled is not None and _safe(cancelled, False):
             out.cancelled = True
             break
         start = _function_start(func)
         if functions is not None and start not in functions:
             continue
+        position += 1
         iterator = _safe(lambda: iter(func.instructions)) if start != NO_FUNCTION else None
         if iterator is None:
             out.errors += 1
@@ -1882,10 +1939,14 @@ def collect_enum_constants(
                 break
             if out.instructions >= max_instructions:
                 out.truncated = True
+                out.stopped_in, out.stopped_at = function_name(func), position
                 break
             out.instructions += 1
             if out.instructions % 4096 == 0 and progress is not None:
-                _safe(lambda: progress(f"Xref Inspector: {out.instructions} instructions scanned"))
+                text = f"Xref Inspector: {out.instructions} instructions scanned"
+                if progress_detail:
+                    text += f" (function {position} of {out.function_total})"
+                _safe(lambda: progress(text))
             if poll.stop(out.instructions):
                 out.cancelled = True
                 break
@@ -1895,6 +1956,8 @@ def collect_enum_constants(
                 out.errors += 1
         if use_il and not (out.truncated or out.cancelled):
             _collect_il(func, start, matcher, out, seen, max_instructions, cancelled)
+            if out.truncated and not out.stopped_at:
+                out.stopped_in, out.stopped_at = function_name(func), position
         if out.truncated or out.cancelled:
             break
     if scan_data and enum_name and not (out.truncated or out.cancelled):
@@ -1970,6 +2033,33 @@ def _describe_cases(obj: Any) -> NodeInfo | None:
     return NodeInfo(op, (), (), info.addr)
 
 
+CASE_WALK_POLL = 1024
+"""The HLIL switch-case walk polls ``cancelled`` every this many nodes."""
+
+
+class _CaseWalk:
+    """:func:`_describe_cases` that stops describing nodes once ``cancelled`` says so.
+
+    :func:`~xref_inspector.core.iltree.build_tree` contains exceptions raised by
+    ``describe``, so a cancelled walk is ended by describing every remaining node
+    as unknown (no children); ``stopped`` then tells the tree is incomplete.
+    """
+
+    def __init__(self, cancelled: Cancelled | None) -> None:
+        self.cancelled = cancelled
+        self.count = 0
+        self.stopped = False
+
+    def describe(self, obj: Any) -> NodeInfo | None:
+        if self.stopped:
+            return None
+        self.count += 1
+        if self.cancelled is not None and self.count % CASE_WALK_POLL == 0 and _safe(self.cancelled, False):
+            self.stopped = True
+            return None
+        return _describe_cases(obj)
+
+
 def _collect_il(
     func: Any,
     start: int,
@@ -2006,11 +2096,19 @@ def _collect_il(
                     record(constant.addr, fallback, constant.value, constant.form)
         except Exception:
             out.errors += 1
+    if cancelled is not None and _safe(cancelled, False):
+        out.cancelled = True
+        return
     hlil = _safe(lambda: func.hlil_if_available)
     root = _safe(lambda: hlil.root) if hlil is not None else None
     if root is not None:
+        walk = _CaseWalk(cancelled)
         try:
-            constants, _ = tree_constants(build_tree(root, _describe_cases, CASE_TREE_LIMITS), limits=CASE_TREE_LIMITS)
+            tree = build_tree(root, walk.describe, CASE_TREE_LIMITS)
+            if walk.stopped:
+                out.cancelled = True
+                return
+            constants, _ = tree_constants(tree, limits=CASE_TREE_LIMITS)
             fallback = _safe(lambda: root.address)
             for constant in constants:
                 record(constant.addr, fallback, constant.value, constant.form)

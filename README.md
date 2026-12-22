@@ -91,7 +91,10 @@ accesses per function, then one row per reference:
 
 Notes under the counts say when a limit stopped the search, when it was cancelled, how
 many references could not be classified or read, how many were resolved through data
-flow, and which settings are involved (`Settings > Xref Inspector > ...`).
+flow, and which settings are involved (`Settings > Xref Inspector > ...`). When the search
+stopped early, the found total and the number of sites read "at least N", the stop is
+also logged as a warning, and, because pointers in data are searched after the code
+references, a note says that data references were not searched.
 
 ## How references are classified
 
@@ -271,7 +274,9 @@ change `complete`; check them when every access kind matters.
 target of kind `"type-field"` whose `start` is the member's offset in the type.
 `binary.sha256` is the SHA-256 of the file at the path the database records, when that
 is a local file of at most 1 GiB; it is empty otherwise (the file is gone, or the path is
-a network or device path, which is never opened).
+a network or device path, which is never opened). Hashing shows its progress in the
+task; cancelling the task while it hashes leaves `sha256` empty, and the export message
+says so.
 
 CSV (comma separated, `"` quoting, CRLF line ends, UTF-8) has the columns
 `address,function,function_name,access,offset,size,field,il_level,expression`. A text
@@ -286,9 +291,10 @@ version 1 files, and reject malformed or oversized input with a `ParseError`.
 
 ## Enumeration member uses
 
-`Find Enum Member Uses...` lists the enumerations defined in the view (with more than
-1000 you type the name or part of it, in any case), asks for one and for one of its
-members or `All members`, and then reads:
+`Find Enum Member Uses...` lists the enumerations defined in the view (more than 1000 are
+shown in a filterable list; where that list is not available you type the name or part
+of it, in any case), asks for one and for one of its members or `All members`, and then
+reads:
 
 * the disassembly of every function: each integer operand is compared with the member
   value; integers inside memory operands (displacements such as the `8` in
@@ -315,6 +321,15 @@ A constant is a use when:
 
 With `All members`, every constant equal to a non-zero member, or for flags an OR of
 members, is listed.
+
+A member whose value is 0 or 1 matches every such constant, and most code has many of
+them (counters, booleans, NULL, return codes), so the report then notes that many uses
+may be coincidental. Limit the search to some functions with `Find Enum Member Uses
+(Filter)...`, or look for the uses marked `shown as this enum`.
+
+When `Maximum Instructions per Enum Search` stops the search, the report says in which
+function (its position and name) it stopped; the progress text of the task also shows
+which function of how many is being read.
 
 Whether an enumeration holds flags is decided by the `Flag Decomposition` setting.
 With `auto`, it does when it has at least two single-bit members, its non-zero values
@@ -379,8 +394,16 @@ the function names typed in a filter dialog, are also looked up in a background 
 * A reference export holds at most 500000 rows and is then marked incomplete; an
   enumeration search lists at most 100000 uses and says so when it stops there.
 * Pointers in data are listed but not highlighted (they are not code).
-* With more than 1000 structure types, enumerations or members, you type the name (or
-  part of it) instead of choosing it from a list.
+* More than 1000 structure types, enumerations or members are shown in Binary Ninja's
+  filterable list; where that list is not available (for example headless), you type the
+  name (or part of it) instead.
+* A thread-local variable (`__declspec(thread)`) is reached through `_tls_index`, the
+  thread's TLS slot and an offset, so no instruction holds its address and no reference
+  to it is found.
+* Unless Binary Ninja resolved the call target, a virtual call (`call [rax+0x18]`) gives
+  no code reference to the called function; the vtable slot appears as a pointer in data,
+  and `Show Type Field References...` on the vtable member can find the calls when the
+  vtable type is applied.
 * When two functions of different architectures start at the same address, a reference
   from one instruction address is classified once.
 

@@ -252,3 +252,34 @@ def test_enum_reports_without_matches_and_with_a_row_limit():
     many = EnumReport(enum_name="E", member="M", value=1, matches=tuple(EnumMatch(n, 1, "M") for n in range(5)))
     assert "Only the first 2 of 5 rows are shown." in render_enum_markdown(many, max_rows=2, links=False)
     assert "Only the first 2 of 5 rows are shown." in render_enum_text(many, max_rows=2)
+
+
+# ----------------------------------------------------------- incomplete searches
+
+
+def test_incomplete_xref_report_prints_at_least_counts():
+    from dataclasses import replace
+
+    complete = replace(REPORT, code_sites=3, data_sites=1)
+    cut = replace(complete, incomplete=True)
+    total = sum(complete.counts.values())
+    assert f"| **All** | {total} |" in render_xref_markdown(complete)
+    assert "At least" not in render_xref_markdown(complete) and "at least" not in render_xref_text(complete)
+    markdown = render_xref_markdown(cut)
+    assert f"| **All** | at least {total} | {len(cut.results)} |" in markdown
+    assert "At least 4 referencing sites: 3 instructions and 1 pointer in data." in markdown
+    text = render_xref_text(cut)
+    assert f"Found at least {total}, shown {len(cut.results)} (found/shown:" in text
+    assert "At least 4 referencing sites: 3 instructions and 1 pointer in data." in text
+
+
+def test_incomplete_enum_report_prints_at_least_counts():
+    from dataclasses import replace
+
+    cut = replace(ENUM_REPORT, incomplete=True)
+    count = len(ENUM_REPORT.matches)
+    assert f"At least {count} uses." in render_enum_markdown(cut) and f"At least {count} uses." in render_enum_text(cut)
+    assert "At least" not in render_enum_markdown(ENUM_REPORT)
+    filtered = replace(cut, matches=cut.matches[:1], found=count)
+    assert f"1 of at least {count} uses found matches the filter." in render_enum_markdown(filtered)
+    assert f"1 of {count} uses found matches the filter." in render_enum_markdown(replace(filtered, incomplete=False))

@@ -109,6 +109,8 @@ class XrefReport:
     """Referencing instructions examined (``None``: not known)."""
     data_sites: int | None = None
     """Pointers in data examined."""
+    incomplete: bool = False
+    """The search stopped early (a limit or a cancel): the found counts are lower bounds ("at least N")."""
 
 
 def _total(report: XrefReport) -> int:
@@ -133,6 +135,11 @@ def _filter_lines(report: XrefReport) -> list[str]:
     return lines
 
 
+def _at_least(report: XrefReport, count: int) -> str:
+    """``count``, prefixed with "at least" when the search stopped early."""
+    return f"at least {count}" if report.incomplete else str(count)
+
+
 def _size(length: int) -> str:
     return plural(length, "byte")
 
@@ -152,6 +159,8 @@ def _sites_line(report: XrefReport) -> str:
         f"{plural(code + data, 'referencing site')}: {plural(code, 'instruction')} and "
         f"{plural(data, 'pointer')} in data."
     )
+    if report.incomplete:
+        line = "At least " + line
     if _total(report) > code + data:
         line += " An instruction can access the target in several ways, so there are more rows than sites."
     return line
@@ -203,7 +212,7 @@ def render_xref_markdown(report: XrefReport, *, links: bool = True, max_rows: in
     lines += ["| Access | Found | Shown |", "|---|---:|---:|"]
     for kind in ACCESS_KINDS:
         lines.append(f"| {kind.value} | {report.counts.get(kind, 0)} | {shown[kind]} |")
-    lines += [f"| **All** | {_total(report)} | {len(report.results)} |", "", md_text(ACCESS_LEGEND), ""]
+    lines += [f"| **All** | {_at_least(report, _total(report))} | {len(report.results)} |", "", md_text(ACCESS_LEGEND), ""]
     sites = _sites_line(report)
     if sites:
         lines += [md_text(sites), ""]
@@ -266,7 +275,7 @@ def render_xref_text(report: XrefReport, *, max_rows: int = MAX_REPORT_ROWS) -> 
         lines = [f"References to {name} at {format_address(target.start)} ({_size(target.length)})"]
     shown = _shown_counts(report)
     summary = ", ".join(f"{kind.value} {report.counts.get(kind, 0)}/{shown[kind]}" for kind in ACCESS_KINDS)
-    lines.append(f"Found {_total(report)}, shown {len(report.results)} (found/shown: {summary})")
+    lines.append(f"Found {_at_least(report, _total(report))}, shown {len(report.results)} (found/shown: {summary})")
     lines.append(ACCESS_LEGEND)
     sites = _sites_line(report)
     if sites:
@@ -322,6 +331,8 @@ class EnumReport:
     """The filter criteria as shown to the user (empty: no filter)."""
     found: int | None = None
     """Uses found before the filter (``None``: no filter, every use found is in ``matches``)."""
+    incomplete: bool = False
+    """The search stopped early (a limit or a cancel): the use counts are lower bounds ("at least N")."""
 
 
 def _enum_function(match: EnumMatch, report: EnumReport) -> str:
@@ -372,10 +383,12 @@ def _enum_found(report: EnumReport) -> int:
 
 def _enum_count_line(report: EnumReport) -> str:
     """``"3 uses."``, or with a filter ``"2 of 5 uses found match the filter."``."""
+    prefix = "At least " if report.incomplete else ""
     if report.found is None:
-        return f"{plural(len(report.matches), 'use')}."
+        return f"{prefix}{plural(len(report.matches), 'use')}."
     verb = "matches" if len(report.matches) == 1 else "match"
-    return f"{len(report.matches)} of {plural(_enum_found(report), 'use')} found {verb} the filter."
+    found = f"at least {plural(_enum_found(report), 'use')}" if report.incomplete else plural(_enum_found(report), "use")
+    return f"{len(report.matches)} of {found} found {verb} the filter."
 
 
 def _enum_empty_line(report: EnumReport) -> str:

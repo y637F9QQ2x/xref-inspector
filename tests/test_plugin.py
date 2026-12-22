@@ -1761,3 +1761,137 @@ def test_cancelled_listings_ask_nothing(enum_program, monkeypatch):
     assert not bn.message_boxes and not bn.reports
     assert plugin._function_list(enum_program, "no_such_function", lambda: True) is None
     assert not bn.message_boxes
+
+
+# ------------------------------------------------- long lists, limits and notes
+
+
+def test_long_lists_use_the_filterable_large_list(monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_CHOICES", 2)
+    names = ["Alpha", "Beta", "Gamma", "Delta" + CJK]
+    bn.queue_answers("get_large_choice_input", 3)
+    assert plugin._pick_by_name("Name", names) == 3
+    call = [call for call in bn.interaction_calls if call[0] == "get_large_choice_input"][-1]
+    assert call[1] == ("Name", plugin.TITLE, ["Alpha", "Beta", "Gamma", "Delta??"])  # Latin-1 labels
+    assert not [call for call in bn.interaction_calls if call[0] == "get_text_line_input"]
+
+
+@pytest.mark.parametrize("answer", [None, NotImplementedError(), RuntimeError("no UI"), 7, -1, True, "x"])
+def test_large_list_falls_back_to_typing(monkeypatch, answer):
+    monkeypatch.setattr(plugin, "MAX_CHOICES", 2)
+    bn.queue_answers("get_large_choice_input", answer)
+    bn.queue_answers("get_text_line_input", "gamma")
+    assert plugin._pick_by_name("Name", ["Alpha", "Beta", "Gamma"]) == 2
+    assert [call[0] for call in bn.interaction_calls] == ["get_large_choice_input", "get_text_line_input"]
+
+
+def test_short_lists_do_not_use_the_large_list():
+    bn.queue_answers("get_choice_input", 1)
+    assert plugin._pick_by_name("Name", ["Alpha", "Beta"]) == 1
+    assert [call[0] for call in bn.interaction_calls] == ["get_choice_input"]
+
+
+def test_structure_picker_uses_the_large_list(view):
+    for index in range(1001):
+        view.define_type(f"s{index:04d}", bn.FakeStructureType([(f"m{index}", 0, bn.int_type(4))]))
+    bn.queue_answers("get_large_choice_input", 1000)
+    bn.queue_answers("get_choice_input", None)  # the member question
+    plugin.show_type_field_references(view)
+    prompt, _, labels = [call for call in bn.interaction_calls if call[0] == "get_choice_input"][-1][1]
+    assert (prompt, labels) == ("Member", ["m1000 (+0x0, 4 bytes)"])
+
+
+def test_truncated_search_prints_at_least_counts_and_warns(program):
+    _register_settings()
+    bn.Settings().set_integer(plugin.KEY_MAX_REFS, 2)
+    plugin.show_references(program, T)
+    markdown = _last_report()["contents"]
+    assert "| **All** | at least " in markdown
+    assert "At least 2 referencing sites: 2 instructions and 0 pointers in data." in markdown
+    assert "Data references were not searched because the search stopped early; pointers to the target in data may exist." in markdown
+    assert bn.find_logs("warn", "stopped after 2 reference sites (xref_inspector.maxReferences)")
+    assert bn.find_logs("warn", "data references to data_404000 were not searched")
+
+
+def test_complete_search_prints_plain_counts_and_does_not_warn(program):
+    plugin.show_references(program, T)
+    markdown = _last_report()["contents"]
+    assert "at least" not in markdown.lower() and "Data references were not searched" not in markdown
+    assert not bn.find_logs("warn", "reference sites")
+
+
+def test_truncated_export_message_keeps_the_written_count_and_notes_skipped_data(program, tmp_path):
+    _register_settings()
+    bn.Settings().set_integer(plugin.KEY_MAX_REFS, 1)
+    path = tmp_path / "cut.json"
+    bn.queue_answers("get_choice_input", 0)
+    bn.queue_answers("get_save_filename_input", str(path))
+    plugin.export_references(program, T)
+    text = bn.message_boxes[-1]["text"]
+    assert text.startswith(f"Exported 1 reference to {path}.")
+    assert "Data references were not searched because the search stopped early" in text
+    document = loads_json(path.read_bytes())
+    assert document.search.include_data and document.search.data_sites == 0 and not document.search.complete
+
+
+def test_export_notes_a_cancelled_hash(program, tmp_path):
+    image = tmp_path / "image.bin"
+    image.write_bytes(bytes(64))
+    program.file.original_filename = str(image)
+    collection = plugin.adapter.collect_xrefs(program, plugin.adapter.resolve_target(program, T))
+    path = tmp_path / "out.json"
+    progress = []
+    plugin._export(program, collection, plugin.read_options(), plugin.XrefFilter(), "json", str(path), (), progress.append, lambda: True)
+    document = loads_json(path.read_bytes())
+    assert document.binary.sha256 == "" and document.search.complete
+    assert "Hashing the file was cancelled, so its SHA-256 (binary.sha256) is empty." in bn.message_boxes[-1]["text"]
+    plugin._export(program, collection, plugin.read_options(), plugin.XrefFilter(), "json", str(path), (), progress.append, lambda: False)
+    assert loads_json(path.read_bytes()).binary.sha256 != ""
+    assert "Hashing the file was cancelled" not in bn.message_boxes[-1]["text"]
+
+
+def test_enum_search_of_zero_or_one_warns_about_coincidental_matches(enum_program):
+    bn.queue_answers("get_choice_input", 2, 1)  # Flags, FLAG_A (= 1)
+    plugin.find_enum_member_uses(enum_program)
+    note = "The searched value is 1, which many unrelated constants also have"
+    assert note in _last_report()["contents"]
+    bn.queue_answers("get_choice_input", 2, 2)  # FLAG_B (= 2)
+    plugin.find_enum_member_uses(enum_program)
+    assert "The searched value is" not in _last_report()["contents"]
+    bn.queue_answers("get_choice_input", 2, 0)  # All members
+    plugin.find_enum_member_uses(enum_program)
+    assert "The searched value is" not in _last_report()["contents"]
+
+
+def test_enum_search_with_value_zero_is_noted(view):
+    view.define_enum("Pool", [("NonPaged", 0), ("Paged", 1)], width=4)
+    main = view.add_function(0x401000, "main")
+    main.set_tokens(0x401000, [bn.token("IntegerToken", "0", 0, 1)])
+    bn.queue_answers("get_choice_input", 0, 1)  # Pool, NonPaged
+    plugin.find_enum_member_uses(view)
+    assert "The searched value is 0, which many unrelated constants also have" in _last_report()["contents"]
+
+
+def test_enum_instruction_limit_names_the_stopping_function_and_warns(enum_program):
+    _register_settings()
+    bn.Settings().set_integer(plugin.KEY_MAX_INSTRUCTIONS, 1000)
+    main = enum_program.get_function_at(0x401000)
+    for index in range(1200):
+        main.set_tokens(0x402000 + index * 4, [bn.token("IntegerToken", "1", 1, 1)])
+    enum_program.add_function(0x500000, "later")
+    bn.queue_answers("get_choice_input", 2, 1)
+    plugin.find_enum_member_uses(enum_program)
+    markdown = _last_report()["contents"]
+    assert "It stopped in function 1 of 2 (main); the functions after it were not read." in markdown
+    assert "At least " in markdown and " uses." in markdown
+    assert bn.find_logs("warn", "stopped after 1000 instructions (xref_inspector.maxEnumInstructions), in function 1 of 2")
+
+
+def test_enum_search_progress_names_the_function_position(enum_program):
+    main = enum_program.get_function_at(0x401000)
+    for index in range(4096):
+        main.set_tokens(0x402000 + index * 4, [bn.token("IntegerToken", "9", 9, 1)])
+    bn.queue_answers("get_choice_input", 2, 2)
+    plugin.find_enum_member_uses(enum_program)
+    history = bn.BackgroundTaskThread.started[-1].progress_history
+    assert "Xref Inspector: 4096 instructions scanned (function 1 of 1)" in history
