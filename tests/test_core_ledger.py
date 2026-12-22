@@ -87,6 +87,21 @@ def test_merged_and_without():
     assert merged.without([]) == merged
 
 
+
+def test_architecture_is_not_part_of_the_site_key():
+    # Two functions of different platforms starting at the same address share a site: the
+    # later entry wins and a record listing both is rejected. The module docs say so.
+    arm, thumb = HighlightEntry(0x1000, 0x1000, RED, "armv7"), HighlightEntry(0x1000, 0x1000, BLUE, "thumb2")
+    assert arm.site == thumb.site == (0x1000, 0x1000)
+    assert HighlightLedger.of([arm, thumb]).entries == (thumb,)
+    document = {"format": LEDGER_FORMAT, "version": 2, "entries": [["0x1000", "0x1000", RED, "armv7"], ["0x1000", "0x1000", BLUE, "thumb2"]]}
+    with pytest.raises(ParseError):
+        HighlightLedger.from_json(json.dumps(document))
+    doc = " ".join((ledger_module.__doc__ or "").split())
+    assert "the architecture is not part of that key" in doc
+    assert "functions of different platforms that start at the same address apart" not in doc
+
+
 def test_ledger_size_limit(monkeypatch):
     monkeypatch.setattr(ledger_module, "MAX_LEDGER_ENTRIES", 2)
     two = HighlightLedger.of([HighlightEntry(1, 1, RED), HighlightEntry(1, 2, RED)])

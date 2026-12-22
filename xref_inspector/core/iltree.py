@@ -778,7 +778,18 @@ def tree_constants(root: ILNode, *, limits: TreeLimits = DEFAULT_LIMITS) -> tupl
         raise TypeError("limits must be a TreeLimits")
     walk = _Walk(root, limits)
     found: list[TreeConstant] = []
-    budget = limits.max_nodes
+    # A node adds at most two entries (an AND mask), so this budget is only a
+    # safety net; reaching it still reports the result as truncated.
+    budget = 2 * limits.max_nodes
+    full = False
+
+    def add(item: TreeConstant) -> None:
+        nonlocal full
+        if len(found) < budget:
+            found.append(item)
+        else:  # pragma: no cover - the walk visits at most max_nodes nodes
+            full = True
+
     while True:
         step = walk.next()
         if step is None:
@@ -786,16 +797,16 @@ def tree_constants(root: ILNode, *, limits: TreeLimits = DEFAULT_LIMITS) -> tupl
         index, node, depth = step
         op = normalize_op(node.op)
         constant = node.int_value("constant")
-        if op.endswith(_PLAIN_CONSTANT_SUFFIXES) and constant is not None and len(found) < budget:
+        if op.endswith(_PLAIN_CONSTANT_SUFFIXES) and constant is not None:
             parent = walk.parent(index)
             parent_op = normalize_op(parent[0].op) if parent else ""
             parent_role = normalize_role(parent[1]) if parent else ""
             if parent_op.endswith("_TEST_BIT") and parent_role == "right":
                 if 0 <= constant < 64:
-                    found.append(TreeConstant(1 << constant, FORM_BIT, node.addr))
+                    add(TreeConstant(1 << constant, FORM_BIT, node.addr))
             elif not _is_address_computation(walk, index):
-                found.append(TreeConstant(constant, FORM_PLAIN, node.addr))
+                add(TreeConstant(constant, FORM_PLAIN, node.addr))
                 if parent_op.endswith("_AND"):
-                    found.append(TreeConstant(constant, FORM_CLEAR, node.addr))
+                    add(TreeConstant(constant, FORM_CLEAR, node.addr))
         walk.descend(index, node, depth)
-    return tuple(found), walk.truncated
+    return tuple(found), walk.truncated or full

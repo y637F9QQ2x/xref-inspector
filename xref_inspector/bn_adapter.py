@@ -23,13 +23,14 @@ from .core.classifier import VALUE_SOURCE_OPS
 from .core.enum_xref import (
     FORM_PLAIN,
     MAX_MEMBERS,
+    UNREADABLE,
     DisplayKind,
     DisplayOverride,
     EnumMatcher,
     combine_overrides,
     display_kind_from_name,
-    extract_constants,
-    resolve_member_values,
+    extract_token_constants,
+    resolve_members,
 )
 from .core.errors import NewerVersionError, ParseError
 from .core.export import BinaryInfo, SearchInfo, Target
@@ -1709,6 +1710,9 @@ class EnumInfo:
     members: tuple[tuple[str, int], ...]
     """Member names and resolved values, in declaration order."""
     width: int
+    dropped: int = 0
+    """Members not listed: values or names that could not be read or used, repeated names,
+    and members beyond :data:`MAX_MEMBERS`."""
 
 
 def _is_enumeration(typ: Any) -> bool:
@@ -1736,12 +1740,17 @@ def list_enums(bv: Any, limit: int = MAX_ENUMS, cancelled: Cancelled | None = No
         if not _is_int(width) or not 1 <= width <= 8:
             continue
         raw_members = _safe(lambda: list(typ.members), []) or []
-        pairs = [(_safe(lambda: member.name), _safe(lambda: member.value)) for member in raw_members[:MAX_MEMBERS]]
+        pairs = [
+            (_safe(lambda: member.name), _safe(lambda: member.value, UNREADABLE)) for member in raw_members[:MAX_MEMBERS]
+        ]
         enum_name = clean_text(_safe(lambda: str(name), ""), MAX_NAME_TEXT)
         if not enum_name:
             continue
-        members = resolve_member_values(pairs, width)
-        result.append(EnumInfo(enum_name, tuple(members.items()), width))
+        resolved = resolve_members(pairs, width)
+        dropped = resolved.skipped + max(0, len(raw_members) - MAX_MEMBERS)
+        if dropped:
+            log_warn(f"{enum_name}: at least {dropped} members could not be read or used; they are not searched")
+        result.append(EnumInfo(enum_name, tuple(resolved.values.items()), width, dropped))
     result.sort(key=lambda info: (info.name, info.width, info.members))
     return result[:limit]
 
@@ -1795,6 +1804,8 @@ class EnumCollection:
     errors: int = 0
     truncated: bool = False
     cancelled: bool = False
+    token_truncated: int = 0
+    """Instructions whose text had more tokens than are read; the constants past the cap were not searched."""
 
     def add(self, addr: int, value: int, form: str, seen: set[tuple[int, int, str]]) -> bool:
         key = (addr, value, form)
@@ -1888,6 +1899,11 @@ def collect_enum_constants(
             break
     if scan_data and enum_name and not (out.truncated or out.cancelled):
         _collect_data(bv, matcher, enum_name, out, seen, cancelled)
+    if out.token_truncated:
+        log_warn(
+            f"{out.token_truncated} instructions had more than {MAX_TOKENS} text tokens;"
+            " the constants past that point were not searched"
+        )
     return out
 
 
@@ -1903,11 +1919,15 @@ def _collect_instruction(
     tokens, addr = item
     if not _is_address(addr):
         return
+    token_list = list(tokens)
     triples = [
         (_token_type_name(token), _safe(lambda: token.value), _safe(lambda: token.operand))
-        for token in list(tokens)[:MAX_TOKENS]
+        for token in token_list[:MAX_TOKENS]
     ]
-    for value, operand in extract_constants(triples):
+    constants, cut = extract_token_constants(triples)
+    if cut or len(token_list) > MAX_TOKENS:
+        out.token_truncated += 1
+    for value, operand in constants:
         if matcher.label_for(value) is None:
             continue
         key = (addr, value)

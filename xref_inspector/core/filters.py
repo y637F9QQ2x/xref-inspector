@@ -469,7 +469,9 @@ class XrefFilter:
             chosen = [kind.value for kind in ACCESS_KINDS if kind in self.kinds]
             lines.append("Access kinds shown: " + (", ".join(chosen) if chosen else "none"))
         if self.functions is not None:
-            labels = self.function_labels or tuple(format_address(start) for start in sorted(self.functions))
+            labels = self.function_labels or tuple(
+                "(no function)" if start == NO_FUNCTION else format_address(start) for start in sorted(self.functions)
+            )
             lines.append("Functions: " + ", ".join(labels))
         if not self.offsets.empty:
             lines.append("Offsets and fields: " + self.offsets.describe())

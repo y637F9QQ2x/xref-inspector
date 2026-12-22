@@ -473,6 +473,17 @@ def test_tree_constants_validation_and_limits():
     assert tree_constants(node("MLIL_LOAD", ("src", deep)), limits=TreeLimits(max_depth=200, max_nodes=10_000))[0] == ()
 
 
+
+def test_tree_constants_keep_every_and_mask_within_the_node_limit():
+    # Each AND(const, const) is 3 nodes but 4 entries (both constants, and the mask again as FORM_CLEAR):
+    # 91 nodes give 120 entries, more than max_nodes, and none may be dropped silently.
+    masks = [node("MLIL_AND", ("left", leaf("MLIL_CONST", n)), ("right", leaf("MLIL_CONST", 0x100 + n))) for n in range(30)]
+    call = node("MLIL_CALL", *[("params", mask) for mask in masks])
+    constants, truncated = tree_constants(call, limits=TreeLimits(max_nodes=100, max_children=64))
+    assert len(constants) == 120 and not truncated
+    assert sum(1 for constant in constants if constant.form == FORM_CLEAR) == 60
+
+
 def test_value_tier_adds_a_constant_to_a_resolved_register():
     # lw v0, 0x10($gp): BN knows gp but gave the sum no value of its own
     gp = node("LLIL_REG", value=T - 0x10)

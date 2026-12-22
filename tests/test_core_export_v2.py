@@ -49,7 +49,7 @@ SEARCH = SearchInfo(
     filter=("Access kinds shown: READ",),
 )
 BINARY = BinaryInfo("sample.exe", SHA, "PE", "x86_64", "windows-x86_64")
-GENERATOR = ("Xref Inspector", "1.1.3")
+GENERATOR = ("Xref Inspector", "1.1.4")
 
 
 def test_full_json_round_trip():

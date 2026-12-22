@@ -302,3 +302,12 @@ def test_fuzz_parse_function_filter():
         rebuilt = ", ".join([f"0x{address:x}" for address in spec.addresses] + list(spec.names))
         assert parse_function_filter(rebuilt) == spec
     assert accepted > 500
+
+
+def test_xref_filter_describes_no_function_without_labels():
+    from xref_inspector.core.filters import XrefFilter
+
+    xfilter = XrefFilter(functions=frozenset({NO_FUNCTION, 0x401000}))
+    assert xfilter.active
+    assert xfilter.describe() == ["Functions: (no function), 0x401000"]
+    assert XrefFilter(functions=frozenset({NO_FUNCTION})).describe() == ["Functions: (no function)"]

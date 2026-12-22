@@ -1350,6 +1350,16 @@ def _enum_search(
         notes.append("The search was cancelled; the results are incomplete.")
     if scan.truncated:
         notes.append(f"The list stops at {plural(scan.max_results, 'match', 'matches')}; there may be more.")
+    if info.dropped:
+        notes.append(f"At least {plural(info.dropped, 'member')} of {info.name} not searched (could not be read or used).")
+    if collection.token_truncated:
+        notes.append(
+            f"At least {plural(collection.token_truncated, 'instruction')} had more text tokens than are read;"
+            " the constants past that point were not searched."
+        )
+    if scan.exhausted:
+        adapter.log_warn("the flag decomposition budget was used up; ORs of members were not searched after that point")
+        notes.append("The flag decomposition budget was used up; constants that are ORs of members may be missing.")
     if collection.errors:
         what = "function, instruction or variable" if collection.errors == 1 else "functions, instructions or variables"
         notes.append(f"{collection.errors} {what} could not be read.")
@@ -1415,7 +1425,15 @@ def _enum_export(
         return
     filtered = efilter is not None and efilter.active
     matches = _shown_enum_matches(collection, scan, efilter)
-    complete = not (collection.truncated or collection.cancelled or scan.truncated or collection.errors)
+    complete = not (
+        collection.truncated
+        or collection.cancelled
+        or scan.truncated
+        or collection.errors
+        or scan.exhausted
+        or collection.token_truncated
+        or choice.info.dropped
+    )
     filter_lines = tuple(f"Filter: {line}" for line in efilter.describe()) if efilter is not None and filtered else ()
     arguments = dict(
         enum_name=choice.info.name,

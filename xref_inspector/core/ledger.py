@@ -8,11 +8,13 @@ The adapter stores it as a JSON string in the view's metadata so that
      "entries": [["0x401000", "0x401234", "RedHighlightColor", "thumb2"], ...]}
 
 Each entry is ``[function start, instruction address, standard color name,
-architecture name]`` (the architecture is ``""`` when unknown; it tells ARM from
-Thumb instructions in one function and functions of different platforms that
-start at the same address apart).  Version 1 records (entries without the
+architecture name]`` (the architecture is ``""`` when unknown; it records the
+architecture the highlight was set with, for example ARM or Thumb, so that it
+can be cleared through the same one).  Version 1 records (entries without the
 architecture) are still read.  Entries are kept sorted and unique per
-``(function, address)``.
+``(function, address)``; the architecture is not part of that key.  Known
+limitation: two functions of different platforms that start at the same address
+share their sites, so only one entry (the later one) is kept for each such site.
 """
 
 from __future__ import annotations

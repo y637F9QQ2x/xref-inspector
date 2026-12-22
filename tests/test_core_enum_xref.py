@@ -712,3 +712,120 @@ def test_scan_enum_constants_can_be_cancelled():
     assert len(scan.matches) == CANCEL_POLL * 2 - 1
     finished = scan_enum_constants(1, {"A": 1}, constants, cancelled=lambda: False)
     assert not finished.cancelled and len(finished.matches) == len(constants)
+
+
+# ------------------------------------------------- failed reads and caps (A-A1, A-A2)
+
+
+def test_an_unreadable_member_value_is_skipped_not_numbered():
+    from xref_inspector.core.enum_xref import UNREADABLE, resolve_members
+
+    resolved = resolve_members([("A", UNREADABLE), ("B", 5), ("C", UNREADABLE), ("D", None), ("E", 9), ("F", None)], width=4)
+    # A and C failed to read: no value is made up for them, nor for D, which follows C
+    assert resolved.values == {"B": 5, "E": 9, "F": 10}
+    assert resolved.skipped == 3 and not resolved.truncated
+    first = resolve_members([("A", UNREADABLE), ("B", None)])
+    assert first.values == {} and first.skipped == 2
+    assert resolve_member_values([("A", UNREADABLE)]) == {}
+
+
+def test_resolve_members_counts_every_skipped_entry():
+    from xref_inspector.core.enum_xref import resolve_members
+
+    members = [("A", 1), ("A", 2), ("", None), ("bad\x00", None), ("TOO_BIG", 1 << 40), "junk", ("FLOAT", 1.5), ("LAST", None)]
+    resolved = resolve_members(members, width=4)
+    # LAST would be (1 << 40) + 1, which does not fit 4 bytes either
+    assert resolved.values == {"A": 1} and resolved.skipped == len(members) - 1
+    many = [(f"M{index}", index) for index in range(MAX_MEMBERS + 10)]
+    capped = resolve_members(many)
+    assert len(capped.values) == MAX_MEMBERS and capped.truncated and capped.skipped == 0
+    exact = resolve_members(many[:MAX_MEMBERS])
+    assert len(exact.values) == MAX_MEMBERS and not exact.truncated
+
+
+def test_matcher_counts_dropped_members():
+    matcher = EnumMatcher(1, {"A": 1, "": 2, "B\n": 4, "BIG": 1 << 40}, width=4)
+    assert matcher.dropped == 3 and [name for name, _ in matcher.members] == ["A"]
+    assert EnumMatcher(1, PROT).dropped == 0
+    many = {f"M{index}": index for index in range(MAX_MEMBERS + 7)}
+    assert EnumMatcher(1, many, flags=False).dropped == 7
+
+
+def test_extract_token_constants_reports_the_token_cap():
+    from xref_inspector.core.enum_xref import extract_token_constants
+
+    flood = [T("IntegerToken", index, 0) for index in range(MAX_TOKENS_PER_INSTRUCTION + 1)]
+    constants, truncated = extract_token_constants(flood)
+    assert len(constants) == MAX_TOKENS_PER_INSTRUCTION and truncated
+    constants, truncated = extract_token_constants(flood[:MAX_TOKENS_PER_INSTRUCTION])
+    assert len(constants) == MAX_TOKENS_PER_INSTRUCTION and not truncated
+    assert extract_token_constants([T("IntegerToken", 3, 1)]) == ([(3, 1)], False)
+
+
+# ----------------------------------------------------- decomposition budget (A-A3)
+
+
+def _crafted_flag_enum(composites: int) -> dict[str, int]:
+    """64 single-bit flags plus many two-bit composites: every multi-bit constant passes is_flag_enum."""
+    members = {f"BIT{bit}": 1 << bit for bit in range(64)}
+    pairs = itertools.combinations(range(64), 2)
+    for index, (low, high) in enumerate(itertools.islice(pairs, composites)):
+        members[f"PAIR{index}"] = (1 << low) | (1 << high)
+    return members
+
+
+def test_flag_decomposition_work_is_bounded():
+    from xref_inspector.core.enum_xref import COVER_FREE_WORK
+
+    members = _crafted_flag_enum(2000)
+    budget = 200_000
+    matcher = EnumMatcher(None, members, width=8, max_work=budget)
+    assert matcher.flags
+    rng = random.Random(7)
+    constants = [(0x1000 + index, rng.getrandbits(64) | 0x3) for index in range(2000)]
+    scan = scan_enum_constants(None, members, constants, width=8, matcher=matcher)
+    assert matcher.exhausted and scan.exhausted
+    # every decomposition stops as soon as the charged steps pass the budget
+    assert matcher._charged <= budget + len(matcher._candidates)
+    assert matcher.work <= budget + len(constants) * (COVER_FREE_WORK + 2 * len(matcher._candidates))
+    # exact member values are still found after the budget ran out
+    assert matcher.classify(1 << 40) == ("BIT40", "")
+
+
+def test_small_flag_enums_never_use_the_budget():
+    flags12 = {f"F{bit}": 1 << bit for bit in range(12)}
+    matcher = EnumMatcher(None, flags12, width=4, max_work=0)
+    constants = [(index, index) for index in range(1, 1 << 12)]
+    scan = scan_enum_constants(None, flags12, constants, width=4, matcher=matcher)
+    assert not scan.exhausted and not matcher.exhausted
+    assert len(scan.matches) == (1 << 12) - 1
+    targeted = EnumMatcher(1, flags12, width=4, max_work=0)
+    assert targeted.classify(0xFFF)[0] == "|".join(f"F{bit}" for bit in range(12))
+
+
+def test_max_work_is_validated():
+    for bad in (-1, 1.5, True, None):
+        with pytest.raises(ValueError):
+            EnumMatcher(1, PROT, max_work=bad)
+
+
+def test_scan_polls_cancellation_by_decomposition_work():
+    from xref_inspector.core.enum_xref import CANCEL_WORK
+
+    members = _crafted_flag_enum(2000)
+    matcher = EnumMatcher(None, members, width=8, max_work=10 * CANCEL_WORK)
+    rng = random.Random(11)
+    constants = [(0x1000 + index, rng.getrandbits(64) | 0x3) for index in range(400)]
+    polls = []
+
+    def never():
+        polls.append(matcher.work)
+        return False
+
+    scan_enum_constants(None, members, constants, width=8, matcher=matcher, cancelled=never)
+    # fewer than CANCEL_POLL constants, so every poll came from the work counter
+    assert polls and all(later - earlier >= CANCEL_WORK for earlier, later in zip([0] + polls, polls))
+    stopped = scan_enum_constants(
+        None, members, constants, width=8, matcher=EnumMatcher(None, members, width=8), cancelled=lambda: True
+    )
+    assert stopped.cancelled

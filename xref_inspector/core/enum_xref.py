@@ -46,20 +46,25 @@ __all__ = (
     "INPUT_FORMS",
     "INTEGER_TOKEN_TYPES",
     "MAX_CONSTANTS",
+    "MAX_COVER_WORK",
     "MAX_MEMBERS",
     "MAX_MEMBER_NAME",
     "MAX_TOKENS_PER_INSTRUCTION",
+    "UNREADABLE",
     "DisplayKind",
     "DisplayOverride",
     "EnumMatch",
     "EnumMatcher",
     "EnumScan",
+    "MemberValues",
     "combine_overrides",
     "display_kind_from_name",
     "extract_constants",
+    "extract_token_constants",
     "find_enum_member_uses",
     "is_flag_enum",
     "resolve_member_values",
+    "resolve_members",
     "scan_enum_constants",
 )
 
@@ -73,6 +78,26 @@ MAX_TOKENS_PER_INSTRUCTION = 4096
 _MAX_CACHE = 65536
 CANCEL_POLL = 1024
 """Constants between two polls of the ``cancelled`` callback of :func:`scan_enum_constants`."""
+CANCEL_WORK = 1_000_000
+"""Flag decomposition steps after which :func:`scan_enum_constants` also polls ``cancelled``."""
+MAX_COVER_WORK = 20_000_000
+"""Flag decomposition steps (beyond :data:`COVER_FREE_WORK` per constant) one :class:`EnumMatcher` may spend.
+
+Once used up, the matcher stops decomposing constants into members
+(``EnumMatcher.exhausted``, ``EnumScan.exhausted``); constants equal to a member
+are still found."""
+COVER_FREE_WORK = 8192
+"""Decomposition steps per constant that are not charged to :data:`MAX_COVER_WORK`
+(at most 64 passes over 64 candidates plus the selection: an enumeration of up to 64
+members stays within it)."""
+
+
+class _Unreadable(enum.Enum):
+    UNREADABLE = "unreadable"
+
+
+UNREADABLE = _Unreadable.UNREADABLE
+"""Value of a ``(name, value)`` member pair whose value could not be read (see :func:`resolve_members`)."""
 
 INTEGER_TOKEN_TYPES = frozenset(
     {"IntegerToken", "PossibleAddressToken", "CharacterConstantToken", "EnumerationMemberToken"}
@@ -204,42 +229,80 @@ def combine_overrides(overrides: Iterable[object], enum_name: str = "") -> Displ
 # --------------------------------------------------------------------- members
 
 
-def resolve_member_values(members: Iterable[object], width: int = 8) -> dict[str, int]:
+@dataclass(frozen=True)
+class MemberValues:
+    """The result of :func:`resolve_members`."""
+
+    values: dict[str, int]
+    """Member name -> value, in declaration order."""
+    skipped: int = 0
+    """Entries read but not used (see :func:`resolve_members`)."""
+    truncated: bool = False
+    """True when there were more than :data:`MAX_MEMBERS` entries (the rest were not read)."""
+
+
+def resolve_members(members: Iterable[object], width: int = 8) -> MemberValues:
     """Member values of an enumeration given as ``(name, value)`` pairs in declaration order.
 
     ``value`` may be ``None`` for an auto-numbered member, which then gets the
-    previous member's value plus one (the first gets 0), as in C.  Values are
-    read as ``width``-byte unsigned numbers; members whose value does not fit,
-    malformed entries, names that are empty, too long or contain control
-    characters, and repeated names are skipped.  At most :data:`MAX_MEMBERS`
-    entries are read.
+    previous member's value plus one (the first gets 0), as in C.  A value of
+    :data:`UNREADABLE` marks a value that could not be read: that member is
+    skipped, and so are auto-numbered members that follow it until a member
+    with a value.  Values are read as ``width``-byte unsigned numbers; members
+    whose value does not fit, malformed entries, names that are empty, too long
+    or contain control characters, and repeated names are skipped.  Each
+    skipped entry is counted in ``MemberValues.skipped``.  At most
+    :data:`MAX_MEMBERS` entries are read (``MemberValues.truncated``).
     """
     bits = _bits(width)
     result: dict[str, int] = {}
     previous: int | None = None
+    known = True
+    skipped = 0
+    truncated = False
     count = 0
     for entry in members:
         count += 1
         if count > MAX_MEMBERS:
+            truncated = True
             break
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            skipped += 1
             continue
         name, value = entry
+        if value is UNREADABLE:
+            known = False
+            skipped += 1
+            continue
         if value is None:
+            if not known:
+                skipped += 1
+                continue
             raw = 0 if previous is None else previous + 1
         elif _is_int(value):
             raw = value
         else:
+            skipped += 1
             continue
         previous = raw
+        known = True
         if not isinstance(name, str) or not name or len(name) > MAX_MEMBER_NAME or not is_clean_text(name):
+            skipped += 1
             continue
         if name in result:
+            skipped += 1
             continue
         normalized = fit_unsigned(raw, bits)
-        if normalized is not None:
+        if normalized is None:
+            skipped += 1
+        else:
             result[name] = normalized
-    return result
+    return MemberValues(result, skipped, truncated)
+
+
+def resolve_member_values(members: Iterable[object], width: int = 8) -> dict[str, int]:
+    """The ``values`` of :func:`resolve_members` (skipped entries are not counted)."""
+    return resolve_members(members, width).values
 
 
 def is_flag_enum(values: Iterable[object]) -> bool:
@@ -299,6 +362,12 @@ class EnumMatcher:
 
     An instance holds a small private cache and is meant for one search; it does
     not share state with other instances.
+
+    ``dropped`` counts the entries of ``enum_members`` that are not searched
+    (beyond :data:`MAX_MEMBERS`, invalid names, values that do not fit).
+    Decomposing constants into members is bounded by ``max_work`` steps (see
+    :data:`MAX_COVER_WORK`); ``work`` counts the steps taken and ``exhausted``
+    tells that the budget ran out, after which no constant is decomposed.
     """
 
     def __init__(
@@ -311,6 +380,7 @@ class EnumMatcher:
         enum_name: str = "",
         preferred: str = "",
         composites: bool = False,
+        max_work: int = MAX_COVER_WORK,
     ) -> None:
         if value is not None and not _is_int(value):
             raise TypeError("value must be an int or None")
@@ -324,26 +394,38 @@ class EnumMatcher:
             raise TypeError("preferred must be a str")
         if not isinstance(composites, bool):
             raise TypeError("composites must be a bool")
+        if not _is_int(max_work) or max_work < 0:
+            raise ValueError("max_work must be a non-negative integer")
         self._bits = _bits(width)
         self._mask = (1 << self._bits) - 1
         self.width = width
         self.enum_name = enum_name
         self.composites = composites
         self.any_member = value is None
+        self.max_work = max_work
+        self.work = 0
+        self._charged = 0
+        self.exhausted = False
         members: list[tuple[str, int]] = []
         seen: set[str] = set()
+        dropped = 0
         for index, (name, member_value) in enumerate(enum_members.items()):
             if index >= MAX_MEMBERS:
+                dropped += len(enum_members) - MAX_MEMBERS
                 break
             if not isinstance(name, str) or not name or len(name) > MAX_MEMBER_NAME or not is_clean_text(name):
+                dropped += 1
                 continue
             if name in seen:
+                dropped += 1
                 continue
             normalized = fit_unsigned(member_value, self._bits)
             if normalized is None:
+                dropped += 1
                 continue
             seen.add(name)
             members.append((name, normalized))
+        self.dropped = dropped
         self.members: tuple[tuple[str, int], ...] = tuple(members)
         by_value: dict[int, str] = {}
         for name, member_value in members:
@@ -401,13 +483,31 @@ class EnumMatcher:
             position = digits.find("1", position + 1)
         return found
 
+    def _spend(self, steps: int, spent: int) -> bool:
+        """Account for ``steps`` more decomposition steps of one constant (``spent`` so far); False once the budget is used up."""
+        self.work += steps
+        charged = max(0, spent + steps - max(spent, COVER_FREE_WORK))
+        if charged:
+            self._charged += charged
+            if self._charged > self.max_work:
+                self.exhausted = True
+                return False
+        return True
+
     def _cover(
         self, constant: int, start: tuple[tuple[str, int], ...], exclude: int | None = None
     ) -> tuple[tuple[str, int], ...] | None:
+        if self.exhausted:
+            return None
         candidates = self._candidates
+        within = self._within(constant)
+        spent = 0
+        if not self._spend(len(within), spent):
+            return None
+        spent += len(within)
         subset = [
             (candidates[index][0], candidates[index][1], index)
-            for index in self._within(constant)
+            for index in within
             if candidates[index][1] != exclude
         ]
         covered = 0
@@ -420,6 +520,9 @@ class EnumMatcher:
             return None
         chosen = list(start)
         while covered != constant:
+            if not self._spend(len(subset), spent):
+                return None
+            spent += len(subset)
             best: tuple[str, int] | None = None
             best_key: tuple[int, int, int] | None = None
             for name, value, index in subset:
@@ -559,6 +662,9 @@ class EnumScan:
     """The result limit the scan ran with."""
     cancelled: bool = False
     """True when ``cancelled`` stopped the scan; the matches are then incomplete."""
+    exhausted: bool = False
+    """True when the matcher used up its decomposition budget (``EnumMatcher.exhausted``):
+    ORs of members past that point were not found, so the matches may be incomplete."""
 
 
 def _constant_entry(entry: object) -> tuple[int, int, str] | None:
@@ -599,8 +705,9 @@ def scan_enum_constants(
     ``flags``, ``width``, ``enum_name``, ``preferred`` and ``composites`` are
     then taken from it and the arguments of the same names are not used.
 
-    ``cancelled`` is polled every :data:`CANCEL_POLL` constants; when it returns
-    true the scan stops with ``EnumScan.cancelled`` set.
+    ``cancelled`` is polled every :data:`CANCEL_POLL` constants and whenever the
+    matcher has spent :data:`CANCEL_WORK` decomposition steps since the last
+    poll; when it returns true the scan stops with ``EnumScan.cancelled`` set.
     """
     if overrides is not None and not isinstance(overrides, Mapping):
         raise TypeError("overrides must be a mapping or None")
@@ -617,14 +724,17 @@ def scan_enum_constants(
     truncated = False
     stopped = False
     count = 0
+    polled_work = matcher.work
     for entry in constants:
         count += 1
         if count > MAX_CONSTANTS:
             truncated = True
             break
-        if cancelled is not None and count % CANCEL_POLL == 0 and cancelled():
-            stopped = True
-            break
+        if cancelled is not None and (count % CANCEL_POLL == 0 or matcher.work - polled_work >= CANCEL_WORK):
+            polled_work = matcher.work
+            if cancelled():
+                stopped = True
+                break
         parsed = _constant_entry(entry)
         if parsed is None:
             skipped += 1
@@ -648,7 +758,7 @@ def scan_enum_constants(
         display = override.kind if override is not None else DisplayKind.DEFAULT
         found[key] = EnumMatch(addr, normalized, label, display, found_form)
     matches = tuple(sorted(found.values(), key=lambda match: (match.addr, match.value, match.label, match.form)))
-    return EnumScan(matches, truncated, skipped, matcher.flags, max_results, stopped)
+    return EnumScan(matches, truncated, skipped, matcher.flags, max_results, stopped, matcher.exhausted)
 
 
 def find_enum_member_uses(
@@ -698,15 +808,23 @@ def extract_constants(tokens: Iterable[object]) -> list[tuple[int, int]]:
     inside memory operands (between ``BeginMemoryOperandToken`` and
     ``EndMemoryOperandToken``) are displacements, not constants, and are
     skipped.  Duplicates are dropped; at most :data:`MAX_TOKENS_PER_INSTRUCTION`
-    tokens are read.
+    tokens are read (:func:`extract_token_constants` also tells whether more
+    were given).
     """
+    return extract_token_constants(tokens)[0]
+
+
+def extract_token_constants(tokens: Iterable[object]) -> tuple[list[tuple[int, int]], bool]:
+    """:func:`extract_constants` and whether tokens past :data:`MAX_TOKENS_PER_INSTRUCTION` were not read."""
     result: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     depth = 0
     count = 0
+    truncated = False
     for token in tokens:
         count += 1
         if count > MAX_TOKENS_PER_INSTRUCTION:
+            truncated = True
             break
         if not isinstance(token, (tuple, list)) or len(token) != 3:
             continue
@@ -725,4 +843,4 @@ def extract_constants(tokens: Iterable[object]) -> list[tuple[int, int]]:
         if key not in seen:
             seen.add(key)
             result.append(key)
-    return result
+    return result, truncated

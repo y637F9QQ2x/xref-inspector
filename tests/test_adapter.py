@@ -850,6 +850,43 @@ def test_list_enums_survives_broken_types(view, monkeypatch):
     assert adapter.list_enums(view) == []
 
 
+
+def test_list_enums_never_numbers_a_member_whose_value_could_not_be_read(view):
+    class BrokenValue:
+        name = "BROKEN"
+
+        @property
+        def value(self):
+            raise RuntimeError("bad value")
+
+    members = [bn.EnumerationMember("A", 4), BrokenValue(), bn.EnumerationMember("AUTO", None), bn.EnumerationMember("B", 9)]
+    view.define_type("Odd", bn.FakeEnumerationType(members, 4))
+    view.define_enum("Clean", [("X", 1)], width=4)
+    infos = {info.name: info for info in adapter.list_enums(view)}
+    # neither BROKEN (5 would be made up) nor AUTO (which follows it) gets a value
+    assert infos["Odd"].members == (("A", 4), ("B", 9)) and infos["Odd"].dropped == 2
+    assert infos["Clean"].dropped == 0
+    assert bn.find_logs("warn", "Odd: at least 2 members")
+
+
+def test_list_enums_counts_members_beyond_the_cap(view, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_MEMBERS", 3)
+    view.define_enum("Many", [(f"M{index}", index) for index in range(5)], width=4)
+    (info,) = adapter.list_enums(view)
+    assert len(info.members) == 3 and info.dropped == 2
+    assert bn.find_logs("warn", "Many: at least 2 members")
+
+
+def test_collect_enum_constants_counts_instructions_past_the_token_cap(view):
+    main = view.add_function(0x401000, "main")
+    main.set_tokens(0x401000, _mov(1))
+    long_text = [bn.token("TextToken", " ") for _ in range(adapter.MAX_TOKENS)] + [bn.token("IntegerToken", "0x1", 1, 1)]
+    main.set_tokens(0x401004, long_text)
+    collection = adapter.collect_enum_constants(view, EnumMatcher(1, {"A": 1}), max_instructions=100)
+    assert collection.constants == [(0x401000, 1, "")] and collection.token_truncated == 1
+    assert bn.find_logs("warn", "1 instructions had more than")
+
+
 def _mov(value, operand=1):
     return [
         bn.token("InstructionToken", "mov"),

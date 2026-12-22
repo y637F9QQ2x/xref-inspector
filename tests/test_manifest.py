@@ -82,7 +82,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.1.3" == __version__
+    assert version == "1.1.4" == __version__
 
 
 def test_types(manifest):
@@ -211,6 +211,7 @@ def test_ci_matrix():
         assert f'"{version}"' in text, version
     assert "fail-fast: false" in text
     assert "python -m coverage report" in text
+    assert "macos" not in text.lower()
 
 
 def test_release_workflow():

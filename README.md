@@ -230,7 +230,7 @@ JSON (format version 2):
 {
   "format": "xref-inspector",
   "version": 2,
-  "generator": {"name": "Xref Inspector", "version": "1.1.3"},
+  "generator": {"name": "Xref Inspector", "version": "1.1.4"},
   "binary": {"file": "sample.exe", "sha256": "...", "view_type": "PE", "arch": "x86_64", "platform": "windows-x86_64"},
   "target": {"kind": "address", "start": "0x404000", "length": 32, "name": "config"},
   "search": {

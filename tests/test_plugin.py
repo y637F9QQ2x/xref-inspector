@@ -1260,6 +1260,37 @@ def test_export_enum_member_uses(enum_program, tmp_path, choice, reader):
     assert bn.message_boxes[-1]["text"].startswith(f"Exported 3 uses of FLAG_A to {path}.")
 
 
+
+def test_enum_search_notes_dropped_members_token_caps_and_the_work_budget(enum_program, tmp_path, monkeypatch):
+    import dataclasses
+
+    class BrokenValue:
+        name = "BROKEN"
+
+        @property
+        def value(self):
+            raise RuntimeError("bad value")
+
+    members = [bn.EnumerationMember("A", 1), BrokenValue(), bn.EnumerationMember("B", 2)]
+    enum_program.define_type("Odd", bn.FakeEnumerationType(members, 4))
+    main = enum_program.get_function_at(0x401000)
+    flood = [bn.token("TextToken", " ") for _ in range(plugin.adapter.MAX_TOKENS)] + [bn.token("IntegerToken", "0x1", 1, 1)]
+    main.set_tokens(0x401100, flood)
+    original = plugin.scan_enum_constants
+    monkeypatch.setattr(plugin, "scan_enum_constants", lambda *args, **kwargs: dataclasses.replace(original(*args, **kwargs), exhausted=True))
+    path = tmp_path / "odd.json"
+    bn.queue_answers("get_choice_input", 3, 1, 0)  # Odd (after Color, Empty, Flags), A, JSON
+    bn.queue_answers("get_save_filename_input", str(path))
+    plugin.export_enum_member_uses(enum_program)
+    document = loads_enum_json(path.read_bytes())
+    assert not document.complete
+    assert "At least 1 member of Odd not searched (could not be read or used)." in document.notes
+    assert any(note.startswith("At least 1 instruction had more text tokens than are read") for note in document.notes)
+    assert "The flag decomposition budget was used up; constants that are ORs of members may be missing." in document.notes
+    assert "The file is marked incomplete." in bn.message_boxes[-1]["text"]
+    assert bn.find_logs("warn", "flag decomposition budget")
+
+
 def test_export_enum_member_uses_cancellation(enum_program, tmp_path):
     for answers in ((None,), (2, None), (2, 1, None)):
         bn.queue_answers("get_choice_input", *answers)
