@@ -1686,7 +1686,8 @@ def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancell
     """SHA-256 of the local file ``path`` (``""`` when it cannot or must not be read; ``None`` when ``cancelled`` stopped it).
 
     ``progress`` receives ``"hashing <file> (N MiB of M MiB)"`` every
-    :data:`HASH_PROGRESS_CHUNKS` chunks; ``cancelled`` is polled before every chunk.
+    :data:`HASH_PROGRESS_CHUNKS` chunks; ``cancelled`` is polled before every chunk
+    that is still to be read (a file read to its end always gets its digest).
     """
     if path.replace("\\", "/").startswith("//"):
         return ""  # UNC or device path: never reach the network
@@ -1700,14 +1701,16 @@ def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancell
         total_mib = (total + (1 << 20) - 1) >> 20
         digest = hashlib.sha256()
         chunks = 0
+        read = 0
         with open(path, "rb") as handle:
             while True:
-                if cancelled is not None and _safe(cancelled, False):
+                if read < total and cancelled is not None and _safe(cancelled, False):
                     return None
                 chunk = handle.read(HASH_CHUNK)
                 if not chunk:
                     break
                 digest.update(chunk)
+                read += len(chunk)
                 chunks += 1
                 if progress is not None and chunks % HASH_PROGRESS_CHUNKS == 0:
                     done = (chunks * HASH_CHUNK) >> 20
@@ -1854,6 +1857,8 @@ class EnumCollection:
     """Name of the function being read when the instruction limit stopped the search."""
     stopped_at: int = 0
     """Position (1-based, of ``function_total``) of that function."""
+    data_truncated: bool = False
+    """The data variables were cut at :data:`MAX_DATA_VARS` (``truncated`` is set too)."""
 
     def add(self, addr: int, value: int, form: str, seen: set[tuple[int, int, str]]) -> bool:
         key = (addr, value, form)
@@ -2192,6 +2197,7 @@ def _collect_data(
     for count, item in enumerate(items or []):
         if count >= MAX_DATA_VARS:
             out.truncated = True
+            out.data_truncated = True
             break
         if cancelled is not None and _safe(cancelled, False):
             out.cancelled = True

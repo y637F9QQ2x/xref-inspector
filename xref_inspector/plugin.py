@@ -688,7 +688,9 @@ def _export(
     filtered = xfilter.active
     results = _sorted(collection, xfilter.apply(collection.results) if filtered else collection.results, options)
     search = adapter.search_info(collection, tuple(xfilter.describe()))
-    binary, hash_stopped = adapter.describe_binary(bv, progress=progress, cancelled=cancelled)
+    # The user chose to write a cancelled search: its (sticky) cancel flag must not also stop the hashing.
+    hash_cancel = None if collection.cancelled else cancelled
+    binary, hash_stopped = adapter.describe_binary(bv, progress=progress, cancelled=hash_cancel)
     written = [path]
     if fmt == "json":
         _write_atomic(path, dumps_json(results, target=target, names=collection.names, search=search, binary=binary, generator=GENERATOR))
@@ -1397,7 +1399,13 @@ def _enum_search(
             "NULL, return codes), so many of these uses may be coincidental. Limit the search to some functions "
             "with Find Enum Member Uses (Filter)..., or look for the uses marked 'shown as this enum'."
         )
-    if collection.truncated:
+    if collection.data_truncated:
+        notes.append(f"At most {adapter.MAX_DATA_VARS} data variables were read; there may be more uses in data.")
+        adapter.log_warn(
+            f"the search for uses of {_enum_subject(choice)} read at most {adapter.MAX_DATA_VARS} data variables; "
+            "there may be more uses in data"
+        )
+    elif collection.truncated:
         notes.append(f"The search stopped after {options.max_instructions} instructions ({_setting_ref(KEY_MAX_INSTRUCTIONS)}).")
         where = f" ({collection.stopped_in})" if collection.stopped_in else ""
         notes.append(

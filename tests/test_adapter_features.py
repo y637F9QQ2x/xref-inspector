@@ -772,3 +772,22 @@ def test_data_references_skipped_after_an_early_stop_are_flagged(view):
     assert off.truncated and not off.data_skipped
     cancelled = adapter.collect_xrefs(view, target, cancelled=lambda: True)
     assert cancelled.cancelled and cancelled.data_skipped
+
+
+def test_file_hash_keeps_a_fully_read_file_when_cancelled_at_the_end(tmp_path, monkeypatch):
+    # Regression: the cancel poll before the end-of-file read dropped a complete digest.
+    path = tmp_path / "one.bin"
+    data = bytes(range(200))
+    path.write_bytes(data)
+    monkeypatch.setattr(adapter, "HASH_CHUNK", 1024)
+    calls = []
+
+    def cancel_on_second_poll():
+        calls.append(1)
+        return len(calls) >= 2
+
+    assert adapter._file_sha256(str(path), None, cancel_on_second_poll) == hashlib.sha256(data).hexdigest()
+    assert len(calls) == 1
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+    assert adapter._file_sha256(str(empty), None, lambda: True) == hashlib.sha256(b"").hexdigest()

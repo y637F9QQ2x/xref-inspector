@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -1895,3 +1896,36 @@ def test_enum_search_progress_names_the_function_position(enum_program):
     plugin.find_enum_member_uses(enum_program)
     history = bn.BackgroundTaskThread.started[-1].progress_history
     assert "Xref Inspector: 4096 instructions scanned (function 1 of 1)" in history
+
+
+def test_export_of_a_cancelled_search_still_hashes_the_file(program, tmp_path):
+    # Regression: writing the partial results of a cancelled search (answer Yes) reused the
+    # task's sticky cancel flag for hashing, so binary.sha256 was always empty.
+    image = tmp_path / "image.bin"
+    image.write_bytes(bytes(64))
+    program.file.original_filename = str(image)
+    collection = plugin.adapter.collect_xrefs(program, plugin.adapter.resolve_target(program, T))
+    collection.cancelled = True
+    path = tmp_path / "partial.json"
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin._export(program, collection, plugin.read_options(), plugin.XrefFilter(), "json", str(path), (), None, lambda: True)
+    document = loads_json(path.read_bytes())
+    assert document.binary.sha256 == hashlib.sha256(bytes(64)).hexdigest()
+    assert not document.search.complete
+    assert "Hashing the file was cancelled" not in bn.message_boxes[-1]["text"]
+    assert not bn.find_logs("warn", "hashing was cancelled")
+
+
+def test_enum_data_variable_cap_is_not_reported_as_the_instruction_limit(enum_program, monkeypatch):
+    # Regression: the data-variable cap was reported as the instruction limit, "function 0 of N".
+    flags = bn.FakeNamedTypeReference("Flags", 4)
+    enum_program.define_data_var(0x405000, 4, "mode", type=flags)
+    monkeypatch.setattr(plugin.adapter, "MAX_DATA_VARS", 0)
+    bn.queue_answers("get_choice_input", 2, 1)
+    plugin.find_enum_member_uses(enum_program)
+    markdown = _last_report()["contents"]
+    assert "function 0 of" not in markdown and "The search stopped after" not in markdown
+    assert "At most 0 data variables were read; there may be more uses in data." in markdown
+    assert "At least " in markdown
+    assert not bn.find_logs("warn", "stopped after")
+    assert bn.find_logs("warn", "the search for uses of FLAG_A read at most 0 data variables; there may be more uses in data")
