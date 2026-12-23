@@ -1687,7 +1687,8 @@ def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancell
 
     ``progress`` receives ``"hashing <file> (N MiB of M MiB)"`` every
     :data:`HASH_PROGRESS_CHUNKS` chunks; ``cancelled`` is polled before every chunk
-    that is still to be read (a file read to its end always gets its digest).
+    that is still to be read (a file read to its end always gets its digest). At most the
+    size seen at the start is read; a file that grew meanwhile gets ``""``.
     """
     if path.replace("\\", "/").startswith("//"):
         return ""  # UNC or device path: never reach the network
@@ -1703,10 +1704,10 @@ def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancell
         chunks = 0
         read = 0
         with open(path, "rb") as handle:
-            while True:
-                if read < total and cancelled is not None and _safe(cancelled, False):
+            while read < total:
+                if cancelled is not None and _safe(cancelled, False):
                     return None
-                chunk = handle.read(HASH_CHUNK)
+                chunk = handle.read(min(HASH_CHUNK, total - read))
                 if not chunk:
                     break
                 digest.update(chunk)
@@ -1715,6 +1716,8 @@ def _file_sha256(path: str, progress: Progress | None = None, cancelled: Cancell
                 if progress is not None and chunks % HASH_PROGRESS_CHUNKS == 0:
                     done = (chunks * HASH_CHUNK) >> 20
                     _safe(lambda: progress(f"Xref Inspector: hashing {name} ({done} MiB of {total_mib} MiB)"))
+            if handle.read(1):
+                return ""  # the file grew while it was hashed: no digest, and never read past its starting size
         return digest.hexdigest()
     except (OSError, ValueError):
         return ""

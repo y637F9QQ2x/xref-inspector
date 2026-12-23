@@ -791,3 +791,39 @@ def test_file_hash_keeps_a_fully_read_file_when_cancelled_at_the_end(tmp_path, m
     empty = tmp_path / "empty.bin"
     empty.write_bytes(b"")
     assert adapter._file_sha256(str(empty), None, lambda: True) == hashlib.sha256(b"").hexdigest()
+
+
+def test_file_hash_never_reads_past_the_starting_size_of_a_growing_file(tmp_path, monkeypatch):
+    # Regression: once the starting size was read, hashing went on to EOF without polling cancel,
+    # so a file that kept growing could be read without bound and the cancel was ignored.
+    path = tmp_path / "growing.bin"
+    data = bytes(range(256)) * 40  # 10240 bytes on disk
+    path.write_bytes(data)
+    monkeypatch.setattr(adapter, "HASH_CHUNK", 256)
+    real_getsize = adapter.os.path.getsize
+    monkeypatch.setattr(adapter.os.path, "getsize", lambda p: 1024 if p == str(path) else real_getsize(p))  # size at stat time
+    reads = []
+    real_open = open
+
+    class CountingHandle:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+
+        def read(self, size=-1):
+            chunk = self._handle.read(size)
+            reads.append(len(chunk))
+            return chunk
+
+    monkeypatch.setattr(adapter, "open", lambda p, mode="r": CountingHandle(real_open(p, mode)), raising=False)
+    polls = []
+    assert adapter._file_sha256(str(path), None, lambda: polls.append(1) or False) == ""
+    assert sum(reads) <= 1024 + 1  # the starting size plus one probe byte, never to EOF
+    assert len(polls) == 4  # every chunk that was read was preceded by a cancel poll
+    monkeypatch.setattr(adapter.os.path, "getsize", real_getsize)
+    assert adapter._file_sha256(str(path), None, lambda: False) == hashlib.sha256(data).hexdigest()
