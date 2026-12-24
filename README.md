@@ -379,6 +379,8 @@ the function names typed in a filter dialog, are also looked up in a background 
   address an expression holds, but uses are not followed further: a pointer loaded into
   a register is `ADDR_TAKEN` there, whatever is done with it later. Jumps are reported
   as `CALL`.
+* A data variable larger than 16 MiB is not taken whole: only the byte at the cursor is
+  inspected (select a range and use `Show References to Selection` instead).
 * A search stops at `Maximum References` reference sites, and an enumeration search at
   `Maximum Instructions per Enum Search` instructions; the report and the export say so.
 * A reference export holds at most 500000 rows and is then marked incomplete; an
@@ -399,7 +401,8 @@ the function names typed in a filter dialog, are also looked up in a background 
 
 ## Prior art
 
-Other tools also classify cross-references by how they use their target:
+Classifying cross-references by how they use their target is long-established work, and
+Xref Inspector gratefully follows the example of the tools that made it familiar:
 
 * [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (proprietary) records a type for
   each cross-reference, such as read, write, offset (the address is taken), call and
@@ -411,9 +414,11 @@ Other tools also classify cross-references by how they use their target:
   references to an address, a type or a structure member. Xref Inspector is built
   entirely on the references and the IL that Binary Ninja provides.
 
-Thanks to the authors of these tools. Inside Binary Ninja, Xref Inspector reads the IL
-of each referencing instruction to name the kind of access, the field and the width. It
-can color and export what it finds, and it lists the uses of enumeration members.
+Our sincere thanks go to the authors of these tools. Xref Inspector is a modest,
+independent helper that covers a small part of the same ground inside Binary Ninja: it
+reads the IL of each referencing instruction to name the kind of access, the field and
+the width, can color and export what it finds, and lists the uses of enumeration
+members. It is not meant to replace any of these tools.
 
 No code from these projects is used; this implementation follows the public Binary
 Ninja API documentation. Xref Inspector is not affiliated with or endorsed by Hex-Rays,
