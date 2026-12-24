@@ -1,27 +1,25 @@
 # Xref Inspector
 
-Cross-references classified by access type, for Binary Ninja.
-
-For a global variable (the whole variable, or one field of it), a function, any range
-of addresses, or a member of a structure type, Xref Inspector lists every reference
-and tells how each one uses the target: **read**, **write**, **address taken**,
-**call**, or **unknown** (not classified). It names the field and the access width of
+For a data variable (the whole variable, or one field of it), a function, any range
+of addresses, or a member of a structure type, Xref Inspector lists every reference in
+Binary Ninja and tells how each one uses the target: read, write, address taken,
+call, or unknown (not classified). It names the field and the access width of
 each read and write, can color the referencing instructions by access kind, exports
 the list to JSON or CSV, and finds the uses of enumeration members, including
 constants that OR several flags together.
 
 ## Installation
 
-Install Xref Inspector from the Extension Manager (**Plugins > Manage Extensions**), or
-clone this repository into the Binary Ninja user plugins folder (**Plugins > Open
-Plugin Folder...**) and restart Binary Ninja. It needs Binary Ninja 6.0 or later and
+Install Xref Inspector from the Extension Manager (`Plugins > Manage Extensions`), or
+clone this repository into the Binary Ninja user plugins folder (`Plugins > Open
+Plugin Folder...`) and restart Binary Ninja. It needs Binary Ninja 6.0 or later and
 no other Python packages.
 
 ## Commands
 
 All commands are in the **Plugins > Xref Inspector** menu. They are also in the command
 palette (Ctrl+P, or Cmd+P on macOS), and you can bind keys to them in the
-Keybindings preferences; `Show References Here` is a good candidate.
+Keybindings preferences, for example to `Show References Here`.
 
 | Command | What it does |
 |---|---|
@@ -122,7 +120,7 @@ operand it is in:
 | `WRITE` | Memory at the address is stored to. | `[data_404000].d = 1` |
 | `ADDR_TAKEN` | The address is used as a value: assigned, passed as an argument, compared, returned, pushed or stored somewhere. | `rcx = &data_404000` |
 | `CALL` | The address is the destination of a call, tail call or jump. | `data_404000()` |
-| `UNKNOWN` | The use could not be classified (see below). Earlier development builds called this `DEREF`; that name is still accepted in settings. | |
+| `UNKNOWN` | The use could not be classified (see below). Settings also accept the older name `DEREF`. | |
 
 * Pointer arithmetic is looked through: `[data_404000 + rax]` is a read or write of
   the target, `rcx = &data_404000 + 8` takes its address. A `LOAD_STRUCT` or
@@ -149,11 +147,6 @@ operand it is in:
   and sites whose IL holds nothing that matches the target even through data flow;
   such sites show their disassembly (IL column `disassembly`).
 
-The classification looks only at the referencing instruction: data flow is used to
-know which address an expression holds, but uses are not followed further. A pointer
-loaded into a register is `ADDR_TAKEN` at that instruction, whatever is done with it
-later. Jumps are reported as `CALL`.
-
 ### Type field references
 
 `Show Type Field References...` uses Binary Ninja's references to a structure member
@@ -166,7 +159,7 @@ highlighted or exported like the other searches, and the highlights it set can b
 removed again with its `Clear the highlights of these references` output. The same
 search starts from the cursor: put it on the field (`p->timeout`) and run `Show
 References Here`, `Highlight References Here`, `Clear Highlights Here` or `Export
-References Here...` (see "What here means").
+References Here...` (see [What "here" means](#what-here-means)).
 
 ## Filtering
 
@@ -182,7 +175,7 @@ References Here...` (see "What here means").
 * only references the IL could not resolve;
 * the output: the report, highlights, or a JSON or CSV export of the selected rows.
 
-## Highlights
+## Highlighting
 
 `Highlight References Here` uses these colors and lists, when it finishes, how many
 instructions it colored per kind:
@@ -233,7 +226,7 @@ JSON (format version 2):
 {
   "format": "xref-inspector",
   "version": 2,
-  "generator": {"name": "Xref Inspector", "version": "1.1.4"},
+  "generator": {"name": "Xref Inspector", "version": "1.1.5"},
   "binary": {"file": "sample.exe", "sha256": "...", "view_type": "PE", "arch": "x86_64", "platform": "windows-x86_64"},
   "target": {"kind": "address", "start": "0x404000", "length": 32, "name": "config"},
   "search": {
@@ -262,10 +255,9 @@ JSON (format version 2):
 `search.complete` is `false` when the search stopped at the `Maximum References`
 limit, was cancelled, could not read some references (`errors`), or the file holds
 fewer rows than the search selected: only the first 500000 rows are written
-(`rows_truncated`). An export started from the filter dialog holds only the rows the
-filter selects; that is not incompleteness: its criteria are listed in
-`search.filter`, and `search.counts` still counts every row found. `unresolved`
-(references whose IL had nothing that matched: `UNKNOWN` rows) and `pruned`
+(`rows_truncated`). Filtering does not change `complete`: `search.filter` lists the
+criteria of a filtered export, and `search.counts` still counts every row found.
+`unresolved` (references whose IL had nothing that matched: `UNKNOWN` rows) and `pruned`
 (references whose IL was too large to search completely: they are listed, but may lack
 an access kind) describe how well the references found were classified, and do not
 change `complete`; check them when every access kind matters.
@@ -291,10 +283,9 @@ version 1 files, and reject malformed or oversized input with a `ParseError`.
 
 ## Enumeration member uses
 
-`Find Enum Member Uses...` lists the enumerations defined in the view (more than 1000 are
-shown in a filterable list; where that list is not available you type the name or part
-of it, in any case), asks for one and for one of its members or `All members`, and then
-reads:
+`Find Enum Member Uses...` lists the enumerations defined in the view (long lists are
+described under Limitations), asks for one and for one of its members or `All members`,
+and then reads:
 
 * the disassembly of every function: each integer operand is compared with the member
   value; integers inside memory operands (displacements such as the `8` in
@@ -386,9 +377,8 @@ the function names typed in a filter dialog, are also looked up in a background 
 
 * The classification looks only at the referencing instruction. Data flow tells which
   address an expression holds, but uses are not followed further: a pointer loaded into
-  a register is `ADDR_TAKEN` there, whatever is done with it later.
-* A data variable larger than 16 MiB is not taken whole: only the byte at the cursor is
-  inspected (select a range and use `Show References to Selection` instead).
+  a register is `ADDR_TAKEN` there, whatever is done with it later. Jumps are reported
+  as `CALL`.
 * A search stops at `Maximum References` reference sites, and an enumeration search at
   `Maximum Instructions per Enum Search` instructions; the report and the export say so.
 * A reference export holds at most 500000 rows and is then marked incomplete; an
@@ -396,7 +386,7 @@ the function names typed in a filter dialog, are also looked up in a background 
 * Pointers in data are listed but not highlighted (they are not code).
 * More than 1000 structure types, enumerations or members are shown in Binary Ninja's
   filterable list; where that list is not available (for example headless), you type the
-  name (or part of it) instead.
+  name or part of it, in any letter case, instead.
 * A thread-local variable (`__declspec(thread)`) is reached through `_tls_index`, the
   thread's TLS slot and an offset, so no instruction holds its address and no reference
   to it is found.
@@ -409,8 +399,7 @@ the function names typed in a filter dialog, are also looked up in a background 
 
 ## Prior art
 
-Classifying cross-references by how they use their target is long-established work, and
-Xref Inspector gratefully follows the example of the tools that made it familiar:
+Other tools also classify cross-references by how they use their target:
 
 * [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (proprietary) records a type for
   each cross-reference, such as read, write, offset (the address is taken), call and
@@ -422,11 +411,9 @@ Xref Inspector gratefully follows the example of the tools that made it familiar
   references to an address, a type or a structure member. Xref Inspector is built
   entirely on the references and the IL that Binary Ninja provides.
 
-Our sincere thanks go to the authors of these tools. Xref Inspector is a modest,
-independent helper that covers a small part of the same ground inside Binary Ninja: it
-reads the IL of each referencing instruction to name the kind of access, the field and
-the width, can color and export what it finds, and lists the uses of enumeration
-members. It is not meant to replace any of these tools.
+Thanks to the authors of these tools. Inside Binary Ninja, Xref Inspector reads the IL
+of each referencing instruction to name the kind of access, the field and the width. It
+can color and export what it finds, and it lists the uses of enumeration members.
 
 No code from these projects is used; this implementation follows the public Binary
 Ninja API documentation. Xref Inspector is not affiliated with or endorsed by Hex-Rays,
@@ -434,9 +421,9 @@ the National Security Agency or Vector 35.
 
 ## Development
 
-The plugin code is split in three layers: `xref_inspector/core` is pure Python
-(standard library only), `xref_inspector/bn_adapter.py` talks to the Binary Ninja API,
-and `xref_inspector/plugin.py` registers the settings and commands.
+`xref_inspector/core` is pure Python (standard library only),
+`xref_inspector/bn_adapter.py` talks to the Binary Ninja API, and
+`xref_inspector/plugin.py` registers the settings and commands.
 
 The tests run without Binary Ninja, against the stand-in API in
 `tests/fake_binaryninja`:
