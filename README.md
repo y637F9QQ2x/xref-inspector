@@ -1,8 +1,8 @@
 # Xref Inspector
 
-For a data variable (the whole variable, or one field of it), a function, any range
-of addresses, or a member of a structure type, Xref Inspector lists every reference in
-Binary Ninja and tells how each one uses the target: read, write, address taken,
+In Binary Ninja, for a data variable (the whole variable, or one field of it), a
+function, any range of addresses, or a member of a structure type, Xref Inspector
+lists every reference and tells how each one uses the target: read, write, address taken,
 call, or unknown (not classified). It names the field and the access width of
 each read and write, can color the referencing instructions by access kind, exports
 the list to JSON or CSV, and finds the uses of enumeration members, including
