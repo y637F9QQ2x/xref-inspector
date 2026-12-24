@@ -714,7 +714,7 @@ def test_scan_enum_constants_can_be_cancelled():
     assert not finished.cancelled and len(finished.matches) == len(constants)
 
 
-# ------------------------------------------------- failed reads and caps (A-A1, A-A2)
+# ------------------------------------------------- failed reads and caps
 
 
 def test_an_unreadable_member_value_is_skipped_not_numbered():
@@ -762,7 +762,7 @@ def test_extract_token_constants_reports_the_token_cap():
     assert extract_token_constants([T("IntegerToken", 3, 1)]) == ([(3, 1)], False)
 
 
-# ----------------------------------------------------- decomposition budget (A-A3)
+# ----------------------------------------------------- decomposition budget
 
 
 def _crafted_flag_enum(composites: int) -> dict[str, int]:

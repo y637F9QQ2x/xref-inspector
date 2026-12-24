@@ -225,7 +225,7 @@ def test_unresolved_and_cancelled_searches_are_noted(program):
 
 
 def test_data_flow_resolution_is_noted(program):
-    # ARM64: adrp x8, page; add x8, x8, #off; ldr w0, [x8] - the load site only sees x8
+    # ARM64: adrp x8, page; add x8, x8, #off; ldr w0, [x8] (the load site only sees x8)
     main = program.get_function_at(0x401000)
     x8 = bn.il("MLIL_VAR", ("src", bn.Variable("x8")), address=0x401050, value=T)
     load = bn.il("MLIL_SET_VAR", ("dest", bn.Variable("w0")), ("src", bn.il("MLIL_LOAD", ("src", x8), address=0x401050, size=4)), address=0x401050, text="w0 = [x8].d")
