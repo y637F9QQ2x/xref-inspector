@@ -218,7 +218,7 @@ def test_enum_json_round_trip():
         data_addresses={0x405000},
         complete=False,
         notes=("Scanned 3 instructions.",),
-        generator=("Xref Inspector", "1.1.4"),
+        generator=("Xref Inspector", "1.1.5"),
     )
     document = loads_enum_json(text)
     assert document == EnumExport(
@@ -231,7 +231,7 @@ def test_enum_json_round_trip():
         1,
         False,
         ("Scanned 3 instructions.",),
-        ("Xref Inspector", "1.1.4"),
+        ("Xref Inspector", "1.1.5"),
     )
     raw = json.loads(text)
     assert raw["matches"][2] == {

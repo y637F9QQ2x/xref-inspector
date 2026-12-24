@@ -5,7 +5,7 @@ JSON (``"format": "xref-inspector-enum"``, ``"version": 1``)::
     {
       "format": "xref-inspector-enum",
       "version": 1,
-      "generator": {"name": "Xref Inspector", "version": "1.1.4"},
+      "generator": {"name": "Xref Inspector", "version": "1.1.5"},
       "enum": {"name": "Flags", "member": "FLAG_A", "value": "0x1"},
       "complete": true,
       "notes": ["Scanned 10 instructions in 1 function."],
